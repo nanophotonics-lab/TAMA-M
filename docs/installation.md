@@ -2,12 +2,13 @@
 
 ## Python package
 
-TAMA-M's Python package provides the Meep adjoint interface. Installing it alone
-does not install Meep or build the native sampler:
+TAMA-M's `tama-m` pip distribution provides the Meep adjoint interface through the
+`tama_m` Python import namespace. Installing it alone does not install Meep
+or build the native sampler:
 
 ```bash
 python -m pip install .
-python -c "import tama; print(tama.__version__)"
+python -c "import tama_m; print(tama_m.__version__)"
 ```
 
 Run these commands from the root of a cloned repository or unpacked source
@@ -26,8 +27,8 @@ conda env create -f environment.yml
 conda activate tama
 python -m pip install .
 python -m pip install --no-build-isolation ./native/meep
-python -c "import tama; print(tama.native_sampler_available())"
-python -c "import tama_meep_native.native_sampler as n; print(n.__file__)"
+python -c "import tama_m; print(tama_m.native_sampler_available())"
+python -c "import tama_m_native.native_sampler as n; print(n.__file__)"
 ```
 
 The last path must point to a compiled extension. `build_native_sampler.sh`
@@ -36,7 +37,7 @@ changing PyMeep, MPI or the compiler environment, even if version strings match.
 Local native wheels are environment-specific; they are not portable Meep wheels.
 OpenMPI, macOS and native Windows builds are outside the validated native lane.
 
-The `meep` extra depends on `tama-meep-native==0.7.0a1`; it does not install
+The `meep` extra depends on `tama-m-native==0.7.0a1`; it does not install
 PyMeep from PyPI. Build the native distribution locally before using the extra.
 
 ### Meep 1.35.0
@@ -56,9 +57,26 @@ python -c "import meep; assert meep.__version__ == '1.35.0'; print(meep.__file__
 python -m pip install .
 MEEP_CONDA_PREFIX="$CONDA_PREFIX" python -m pip install \
   --no-build-isolation --no-deps --force-reinstall ./native/meep
-python -c "import tama; assert tama.native_sampler_available()"
+python -c "import tama_m; assert tama_m.native_sampler_available()"
 ```
 
 A source installation can leave older conda package metadata in place. Use the
 imported version and linked `libmeep` to identify the engine used for a benchmark.
 Keep the release archive and build options with the benchmark record.
+
+## Upgrading
+
+The core and native distributions are now named `tama-m` and `tama-m-native`.
+In the active Meep/MPI environment, remove the old distributions and install both
+from the new repository root:
+
+```bash
+python -m pip uninstall tama tama-meep-native
+python -m pip install .
+python -m pip install --no-build-isolation ./native/meep
+python -c "import tama_m; assert tama_m.native_sampler_available()"
+```
+
+Update Python imports from `tama` to `tama_m` and from `tama_meep_native` to
+`tama_m_native`, including imports from their submodules. The old import names
+have no compatibility aliases. The native source directory remains `native/meep`.

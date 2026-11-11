@@ -1,8 +1,8 @@
 import numpy as np
 import pytest
 
-import tama as tm
-from tama.fabrication import _periodic_conic_transfer
+import tama_m as tm
+from tama_m.fabrication import _periodic_conic_transfer
 
 
 @pytest.mark.parametrize(

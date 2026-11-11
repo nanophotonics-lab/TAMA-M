@@ -1,7 +1,7 @@
 import numpy as np
 import pytest
 
-import tama.native_design as native_design
+import tama_m.native_design as native_design
 
 
 class _FakeMapping:
@@ -135,7 +135,7 @@ def test_finish_forward_preserves_memmap_values_after_discard(tmp_path):
 def test_material_plan_transfer_checks_fields_and_signature(monkeypatch):
     from types import SimpleNamespace
 
-    from tama.sampling_grid import NativeDesignField
+    from tama_m.sampling_grid import NativeDesignField
 
     class Simulation:
         pass

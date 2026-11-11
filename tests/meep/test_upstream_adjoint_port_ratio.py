@@ -36,7 +36,7 @@ import numpy as np
 import pytest
 from autograd import numpy as npa
 
-import tama as tm
+import tama_m as tm
 
 CASES = [
     ("1500_1550bw_01relative_gaussian_port1", (1 / 1.50, 1 / 1.55), 3, 0.1, 0),

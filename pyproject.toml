@@ -3,7 +3,7 @@ requires = ["setuptools>=77"]
 build-backend = "setuptools.build_meta"
 
 [project]
-name = "tama"
+name = "tama-m"
 version = "0.7.0a1"
 description = "TAMA-M: Time-domain Adjoint with Memory-efficient Acceleration for Meep"
 readme = "README.md"
@@ -31,13 +31,13 @@ classifiers = [
 ]
 
 [project.optional-dependencies]
-meep = ["tama-meep-native==0.7.0a1"]
+meep = ["tama-m-native==0.7.0a1"]
 
 [project.urls]
-Homepage = "https://github.com/nanophotonics-lab/TAMA"
+Homepage = "https://github.com/nanophotonics-lab/TAMA-M"
 Documentation = "https://tama-adjoint.readthedocs.io/en/latest/"
-Repository = "https://github.com/nanophotonics-lab/TAMA"
-Issues = "https://github.com/nanophotonics-lab/TAMA/issues"
+Repository = "https://github.com/nanophotonics-lab/TAMA-M"
+Issues = "https://github.com/nanophotonics-lab/TAMA-M/issues"
 
 [dependency-groups]
 docs = [
@@ -51,7 +51,7 @@ package-dir = {"" = "src"}
 
 [tool.setuptools.packages.find]
 where = ["src"]
-include = ["tama*"]
+include = ["tama_m", "tama_m.*"]
 
 [tool.setuptools.package-data]
 "*" = ["*.pyi", "py.typed"]

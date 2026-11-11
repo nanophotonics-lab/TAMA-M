@@ -2,8 +2,8 @@ import meep as mp
 import numpy as np
 import pytest
 
-import tama as tm
-from tama.specs import Near2FarTarget
+import tama_m as tm
+from tama_m.specs import Near2FarTarget
 
 
 def test_mirror_settings_reach_forward_and_adjoint_simulations():

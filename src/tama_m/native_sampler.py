@@ -4,12 +4,12 @@ from importlib import import_module as _import_module
 import sys as _sys
 
 try:
-    _native = _import_module("tama_meep_native.native_sampler")
+    _native = _import_module("tama_m_native.native_sampler")
 except ModuleNotFoundError as exc:
-    if exc.name not in ("tama_meep_native", "tama_meep_native.native_sampler"):
+    if exc.name not in ("tama_m_native", "tama_m_native.native_sampler"):
         raise
     raise ImportError(
-        "TAMA native sampler extension is not built; install tama-meep-native "
+        "TAMA native sampler extension is not built; install tama-m-native "
         "from native/meep in the active Meep/MPI conda environment."
     ) from exc
 

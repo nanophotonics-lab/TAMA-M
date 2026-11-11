@@ -2,9 +2,9 @@ import meep as mp
 import numpy as np
 import pytest
 
-from tama import native_sampler
-from tama.objectives import _adjoint_point_sources
-from tama.sampling_grid import FastPointMonitor
+from tama_m import native_sampler
+from tama_m.objectives import _adjoint_point_sources
+from tama_m.sampling_grid import FastPointMonitor
 
 
 @pytest.mark.mpi2

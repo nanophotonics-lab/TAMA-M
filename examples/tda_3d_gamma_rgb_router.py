@@ -27,7 +27,7 @@ from pathlib import Path
 import meep as mp
 import numpy as np
 
-import tama as tm
+import tama_m as tm
 
 RESOLUTION = 8
 COURANT = 0.125

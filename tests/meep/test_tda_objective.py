@@ -2,9 +2,9 @@ import numpy as np
 import meep as mp
 import pytest
 
-import tama as tm
-import tama.objectives as objectives_module
-import tama.tda_objective as tda_module
+import tama_m as tm
+import tama_m.objectives as objectives_module
+import tama_m.tda_objective as tda_module
 from _objective_test_helpers import (
     _FakeFields,
     _fake_indexed_transpose_stencil,

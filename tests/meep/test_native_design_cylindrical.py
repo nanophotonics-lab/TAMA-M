@@ -2,8 +2,8 @@ import meep as mp
 import numpy as np
 import pytest
 
-import tama as tm
-from tama.sampling_grid import NativeDesignField
+import tama_m as tm
+from tama_m.sampling_grid import NativeDesignField
 
 
 def _make_cylindrical_design(*, center_r=0.75, size_r=0.8):

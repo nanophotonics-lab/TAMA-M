@@ -126,4 +126,4 @@ elseif(UNIX)
     )
 endif()
 
-install(TARGETS native_sampler LIBRARY DESTINATION tama_meep_native)
+install(TARGETS native_sampler LIBRARY DESTINATION tama_m_native)

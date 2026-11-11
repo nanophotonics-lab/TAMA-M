@@ -25,7 +25,7 @@ import pytest
 from autograd import numpy as npa
 from autograd import tensor_jacobian_product
 
-import tama as tm
+import tama_m as tm
 
 
 def _fourier(history, dt, frequency):

@@ -8,9 +8,9 @@ import meep as mp
 import numpy as np
 import pytest
 
-import tama as tm
-from tama import multi_tda_objective as multi_module
-from tama import near2far as far_module
+import tama_m as tm
+from tama_m import multi_tda_objective as multi_module
+from tama_m import near2far as far_module
 
 
 def _problem(kind="field"):

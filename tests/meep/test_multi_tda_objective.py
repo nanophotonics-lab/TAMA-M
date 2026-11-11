@@ -9,11 +9,11 @@ import pytest
 import scipy.interpolate as spi
 from scipy.signal import convolve, freqz
 
-import tama as tm
-import tama.eigenmode as eigenmode_module
-import tama.flux as flux_module
-import tama.multi_tda_objective as multi_tda_module
-from tama.objectives import _tabulated_cubic_source
+import tama_m as tm
+import tama_m.eigenmode as eigenmode_module
+import tama_m.flux as flux_module
+import tama_m.multi_tda_objective as multi_tda_module
+from tama_m.objectives import _tabulated_cubic_source
 from _objective_test_helpers import (
     _FakeFields,
     _fake_indexed_transpose_stencil,

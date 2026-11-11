@@ -1,16 +1,17 @@
 # Python API
 
 ```python
-import tama as tm
+import tama_m as tm
 ```
 
-TAMA-M uses the Python package `tama`. Importing the package loads a lightweight
-interface. Accessing exports such as `tm.TDAObjective` and `tm.DesignGrid` loads
+TAMA-M's pip distribution is named `tama-m`, and its Python import namespace is
+`tama_m`. Importing the package loads a lightweight interface.
+Accessing exports such as `tm.TDAObjective` and `tm.DesignGrid` loads
 their Meep modules. Direct module imports are also available:
 
 ```python
-from tama.tda_objective import TDAObjective
-from tama.specs import DesignGrid, SimulationSpec
+from tama_m.tda_objective import TDAObjective
+from tama_m.specs import DesignGrid, SimulationSpec
 ```
 
 ## Evaluation contract
@@ -32,7 +33,8 @@ coordinates and units follow Meep conventions. See the
 
 ## Package layout
 
-The numerical modules are under `tama`, including `tama.tda_objective`,
-`tama.multi_tda_objective`, and `tama.specs`.
-The compiled sampler is packaged as `tama_meep_native`. Build it from
-`native/meep` after installing the core package. See [installation](installation.md).
+The numerical modules are under `tama_m`, including `tama_m.tda_objective`,
+`tama_m.multi_tda_objective`, and `tama_m.specs`.
+The `tama-m-native` distribution provides the compiled sampler under
+`tama_m_native`. Build it from `native/meep` after installing the core package.
+See [installation](installation.md).

@@ -1,7 +1,7 @@
 import meep as mp
 import numpy as np
 
-import tama as tm
+import tama_m as tm
 
 
 def test_finite_source_regularization_preserves_complex_phase():

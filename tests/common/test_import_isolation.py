@@ -21,25 +21,29 @@ def test_import_without_meep():
                     raise ModuleNotFoundError('unavailable engine', name=fullname)
 
         sys.meta_path.insert(0, BlockMeep())
-        import tama
+        import tama_m
+        assert not {'tama', 'tama_meep', 'tama_meep_native'} & sys.modules.keys()
         assert not {'meep', 'numpy'} & sys.modules.keys()
-        assert 'TDAObjective' in dir(tama)
-        assert not hasattr(tama, 'get_backend')
-        assert 'get_backend' not in tama.__all__
-        assert importlib.util.find_spec('tama.backends') is None
+        assert 'TDAObjective' in dir(tama_m)
+        assert not hasattr(tama_m, 'get_backend')
+        assert 'get_backend' not in tama_m.__all__
+        assert importlib.util.find_spec('tama_m.backends') is None
         try:
-            tama.PointTarget
+            tama_m.PointTarget
         except ModuleNotFoundError as exc:
             assert exc.name == 'meep', exc
             assert 'requires pymeep' in str(exc), exc
         else:
             raise AssertionError('missing Meep must fail')
         try:
-            tama.nonexistent_attribute
+            tama_m.nonexistent_attribute
         except AttributeError:
             pass
         else:
             raise AssertionError('unknown attribute must fail')
+        assert callable(tama_m.tanh_projection)
+        assert 'meep' not in sys.modules
+        assert not {'tama', 'tama_meep', 'tama_meep_native'} & sys.modules.keys()
     """)
 
 
@@ -54,9 +58,9 @@ def test_unrelated_dependency_error_is_not_hidden():
                     raise ModuleNotFoundError('original dependency failure', name=fullname)
 
         sys.meta_path.insert(0, BlockNumpy())
-        import tama
+        import tama_m
         try:
-            tama.tanh_projection
+            tama_m.tanh_projection
         except ModuleNotFoundError as exc:
             assert exc.name == 'numpy'
             assert str(exc) == 'original dependency failure'
@@ -73,15 +77,16 @@ def test_native_sampler_import_guard_raises_clear_missing_extension_error():
 
         class BlockNative(importlib.abc.MetaPathFinder):
             def find_spec(self, fullname, path=None, target=None):
-                if fullname.split('.')[0] == 'tama_meep_native':
+                if fullname.split('.')[0] == 'tama_m_native':
                     raise ModuleNotFoundError('unavailable extension', name=fullname)
 
         sys.meta_path.insert(0, BlockNative())
         try:
-            importlib.import_module('tama.native_sampler')
+            importlib.import_module('tama_m.native_sampler')
         except ImportError as exc:
             assert 'native sampler extension is not built' in str(exc)
-            assert 'install tama-meep-native' in str(exc)
+            assert 'install tama-m-native' in str(exc)
         else:
             raise AssertionError('missing native extension must fail')
+        assert not {'tama', 'tama_meep', 'tama_meep_native'} & sys.modules.keys()
     """)

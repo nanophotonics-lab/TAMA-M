@@ -9,6 +9,6 @@ date-released: "2026-11-06"
 authors:
   - family-names: Park
     given-names: JaeHyeon
-repository-code: "https://github.com/nanophotonics-lab/TAMA"
+repository-code: "https://github.com/nanophotonics-lab/TAMA-M"
 url: "https://tama-adjoint.readthedocs.io/en/latest/"
 license: GPL-3.0-only

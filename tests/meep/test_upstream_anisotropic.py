@@ -21,8 +21,8 @@ import numpy as np
 import pytest
 from autograd import tensor_jacobian_product
 
-import tama as tm
-from tama_meep_native import native_sampler
+import tama_m as tm
+from tama_m_native import native_sampler
 
 
 def _problem(averaging):

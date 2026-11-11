@@ -1,7 +1,7 @@
 import numpy as np
 import pytest
 
-from tama import native_sampler
+from tama_m import native_sampler
 
 
 def test_native_sampler_supports_more_than_one_rank_mask_word_without_65_ranks():

@@ -2,13 +2,13 @@
 
 ```text
 TAMA-M/
-├── pyproject.toml                 # pure Python tama distribution
+├── pyproject.toml                 # pure Python tama-m distribution
 ├── native/meep/
-│   ├── pyproject.toml             # tama-meep-native distribution
+│   ├── pyproject.toml             # tama-m-native distribution
 │   ├── CMakeLists.txt
 │   ├── native_sampler.cpp         # C++ sampler
-│   └── src/tama_meep_native/
-├── src/tama/
+│   └── src/tama_m_native/
+├── src/tama_m/
 │   ├── __init__.py                # lazy public API exports
 │   ├── nyquist.py                 # reconstruction coefficients
 │   ├── specs.py                   # scene and design specifications
@@ -22,4 +22,4 @@ TAMA-M/
 ```
 
 Meep is installed separately. The Python package and native sampler use its
-Python and C++ APIs. Numerical implementations reside directly in `src/tama`.
+Python and C++ APIs. Numerical implementations reside directly in `src/tama_m`.

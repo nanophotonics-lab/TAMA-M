@@ -1,6 +1,6 @@
 TAMA-M native sampler licensing and component provenance
 
-The tama-meep-native distribution is licensed under the GNU General Public
+The tama-m-native distribution is licensed under the GNU General Public
 License, version 3 only (GPL-3.0-only). The complete GPL version 3 text is in
 LICENSE, obtained without modification from https://www.gnu.org/licenses/gpl-3.0.txt.
 

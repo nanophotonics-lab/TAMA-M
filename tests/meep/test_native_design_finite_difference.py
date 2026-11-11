@@ -4,13 +4,13 @@ import meep as mp
 import numpy as np
 import pytest
 
-import tama as tm
-import tama.multi_tda_objective as multi_tda_module
-import tama.tda_objective as tda_module
-from tama import native_sampler
-from tama.native_design import _forward_derivative_into
-from tama.nyquist import _WindowedSincReconstructor
-from tama.sampling_grid import NativeDesignField
+import tama_m as tm
+import tama_m.multi_tda_objective as multi_tda_module
+import tama_m.tda_objective as tda_module
+from tama_m import native_sampler
+from tama_m.native_design import _forward_derivative_into
+from tama_m.nyquist import _WindowedSincReconstructor
+from tama_m.sampling_grid import NativeDesignField
 
 
 def _python_adjoint_loop_reference(

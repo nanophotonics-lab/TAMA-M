@@ -2,8 +2,8 @@ import meep as mp
 import numpy as np
 import pytest
 
-import tama as tm
-from tama.multi_tda_objective import (
+import tama_m as tm
+from tama_m.multi_tda_objective import (
     temporal_convolve_signal,
     temporal_convolve_signal_transpose,
 )

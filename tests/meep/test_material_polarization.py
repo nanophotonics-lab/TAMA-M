@@ -4,8 +4,8 @@ import meep as mp
 import numpy as np
 import pytest
 
-import tama as tm
-from tama import design_collection, sampling_grid
+import tama_m as tm
+from tama_m import design_collection, sampling_grid
 
 
 def _scene(component=mp.Ez, beta=1, coordinates="2d", eps_only=False, both_on=False):

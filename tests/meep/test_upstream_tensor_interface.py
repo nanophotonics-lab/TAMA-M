@@ -9,8 +9,8 @@ import meep as mp
 import numpy as np
 import pytest
 
-import tama as tm
-from tama.sampling_grid import _prepare_native_material
+import tama_m as tm
+from tama_m.sampling_grid import _prepare_native_material
 
 
 def _plane_coefficients(mode, axis):

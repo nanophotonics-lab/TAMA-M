@@ -41,7 +41,7 @@ def __getattr__(name):
         if exc.name != "meep":
             raise
         raise ModuleNotFoundError(
-            f"tama.{name} requires pymeep in the active environment.",
+            f"tama_m.{name} requires pymeep in the active environment.",
             name="meep",
         ) from exc
     globals()[name] = value

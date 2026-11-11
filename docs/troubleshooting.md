@@ -8,7 +8,7 @@ package inside the active Meep/MPI environment:
 ```bash
 cd <tama-source-directory>
 python -m pip install --no-deps --no-build-isolation --no-cache-dir --force-reinstall ./native/meep
-python -c "import tama; print(tama.__file__); print(tama.native_sampler_available())"
+python -c "import tama_m; print(tama_m.__file__); print(tama_m.native_sampler_available())"
 ```
 
 If `mpic++` is missing:

@@ -6,8 +6,8 @@ import numpy as np
 import pytest
 from meep.timing_measurements import MeepTimingMeasurements
 
-import tama as tm
-import tama.adaptive_chunking as adaptive_module
+import tama_m as tm
+import tama_m.adaptive_chunking as adaptive_module
 
 
 def _fake_group_sum(local_values):

@@ -5,7 +5,7 @@ import numpy as np
 import pytest
 from scipy.signal import convolve
 
-import tama.multi_tda_objective as module
+import tama_m.multi_tda_objective as module
 
 
 @pytest.mark.parametrize("shape", [(1,), (3, 2), (17, 2, 3)])

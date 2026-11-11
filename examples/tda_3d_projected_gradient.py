@@ -13,7 +13,7 @@ import argparse
 import meep as mp
 import numpy as np
 
-import tama as tm
+import tama_m as tm
 
 RESOLUTION = 20
 DESIGN_SHAPE = (8, 8, 8)

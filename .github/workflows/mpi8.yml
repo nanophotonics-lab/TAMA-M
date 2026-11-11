@@ -56,8 +56,8 @@ jobs:
           set -euo pipefail
           mkdir -p "$RUNNER_TEMP/dist" "$RUNNER_TEMP/wheelhouse" "$RUNNER_TEMP/release"
           python -m build --sdist --no-isolation --outdir "$RUNNER_TEMP/dist"
-          tar -xzf "$RUNNER_TEMP"/dist/tama-*.tar.gz -C "$RUNNER_TEMP/release"
-          source_dir=$(find "$RUNNER_TEMP/release" -mindepth 1 -maxdepth 1 -type d -name 'tama-*')
+          tar -xzf "$RUNNER_TEMP"/dist/tama_m-*.tar.gz -C "$RUNNER_TEMP/release"
+          source_dir=$(find "$RUNNER_TEMP/release" -mindepth 1 -maxdepth 1 -type d -name 'tama_m-*')
           python -m pip wheel --no-build-isolation --no-deps --wheel-dir "$RUNNER_TEMP/wheelhouse" "$source_dir" "$source_dir/native/meep"
           python -m pip install --no-deps "$RUNNER_TEMP"/wheelhouse/*.whl
           echo "TAMA_RELEASE_SOURCE=${source_dir}" >> "$GITHUB_ENV"
@@ -66,11 +66,11 @@ jobs:
         shell: micromamba-shell {0}
         run: >-
           python -c "from importlib.machinery import EXTENSION_SUFFIXES;
-          import importlib.util, tama;
-          origin = importlib.util.find_spec('tama_meep_native.native_sampler').origin;
+          import importlib.util, tama_m;
+          origin = importlib.util.find_spec('tama_m_native.native_sampler').origin;
           print(origin);
           assert any(origin.endswith(suffix) for suffix in EXTENSION_SUFFIXES);
-          assert tama.native_sampler_available()"
+          assert tama_m.native_sampler_available()"
 
       - name: Verify validation environment
         shell: micromamba-shell {0}

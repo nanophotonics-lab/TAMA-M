@@ -8,8 +8,8 @@ import numpy as np
 import pytest
 import scipy.interpolate as spi
 
-from tama import native_sampler
-from tama.sampling_grid import (
+from tama_m import native_sampler
+from tama_m.sampling_grid import (
     _prepare_native_material,
     _validate_native_material_grid,
 )
@@ -146,7 +146,7 @@ def test_complex_mpi_double_count_checks_the_expanded_count():
         native_sampler._complex_mpi_double_count_for_testing(int_max // 2 + 1)
 
 
-def test_native_plan_capsules_use_tama_qualified_names():
+def test_native_plan_capsules_use_tama_m_qualified_names():
     simulation = mp.Simulation(
         cell_size=mp.Vector3(1.0, 1.0),
         resolution=4,
@@ -166,8 +166,8 @@ def test_native_plan_capsules_use_tama_qualified_names():
             [0.0],
             int(mp.Ez),
         )
-        assert "tama.native_sampler.ComponentGridPlan" in repr(grid_plan)
-        assert "tama.native_sampler.ComponentPointPlan" in repr(point_plan)
+        assert "tama_m.native_sampler.ComponentGridPlan" in repr(grid_plan)
+        assert "tama_m.native_sampler.ComponentPointPlan" in repr(point_plan)
     finally:
         simulation.reset_meep()
 

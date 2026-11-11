@@ -2,8 +2,8 @@ import meep as mp
 import numpy as np
 import pytest
 
-from tama import native_sampler
-from tama.sampling_grid import FastFieldGrid, FastPointMonitor
+from tama_m import native_sampler
+from tama_m.sampling_grid import FastFieldGrid, FastPointMonitor
 
 
 @pytest.fixture(

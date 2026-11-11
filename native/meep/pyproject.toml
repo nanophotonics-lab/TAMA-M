@@ -3,7 +3,7 @@ requires = ["scikit-build-core>=1.0", "numpy"]
 build-backend = "scikit_build_core.build"
 
 [project]
-name = "tama-meep-native"
+name = "tama-m-native"
 version = "0.7.0a1"
 description = "Meep/MPI native sampler for TAMA-M"
 readme = "README.md"
@@ -21,7 +21,7 @@ classifiers = [
 [tool.scikit-build]
 minimum-version = "1.0"
 cmake.version = ">=3.20"
-wheel.packages = ["src/tama_meep_native"]
+wheel.packages = ["src/tama_m_native"]
 sdist.inclusion-mode = "explicit"
-sdist.include = ["LICENSE", "THIRD_PARTY_NOTICES.txt", "licenses/**", "README.md", "pyproject.toml", "CMakeLists.txt", "native_sampler.cpp", "material_tensor.hpp", "near2far_sources.hpp", "src/tama_meep_native/**"]
+sdist.include = ["LICENSE", "THIRD_PARTY_NOTICES.txt", "licenses/**", "README.md", "pyproject.toml", "CMakeLists.txt", "native_sampler.cpp", "material_tensor.hpp", "near2far_sources.hpp", "src/tama_m_native/**"]
 sdist.exclude = ["**/__pycache__/**", "**/*:Zone.Identifier"]

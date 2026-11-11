@@ -1,6 +1,6 @@
 TAMA-M licensing and component provenance
 
-The TAMA-M Python package and tama-meep-native distribution are licensed under
+The tama-m Python package and tama-m-native distribution are licensed under
 the GNU General Public License, version 3 only (GPL-3.0-only). The complete
 GPL version 3 text is in LICENSE and native/meep/LICENSE, obtained without modification from:
 https://www.gnu.org/licenses/gpl-3.0.txt

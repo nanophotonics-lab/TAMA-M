@@ -83,8 +83,8 @@ jobs:
           python -m build --sdist --no-isolation \
             --outdir "${RUNNER_TEMP}/dist"
           python -m twine check "${RUNNER_TEMP}"/dist/*.tar.gz
-          tar -xzf "${RUNNER_TEMP}"/dist/tama-*.tar.gz -C "${RUNNER_TEMP}/release"
-          source_dir=$(find "${RUNNER_TEMP}/release" -mindepth 1 -maxdepth 1 -type d -name 'tama-*')
+          tar -xzf "${RUNNER_TEMP}"/dist/tama_m-*.tar.gz -C "${RUNNER_TEMP}/release"
+          source_dir=$(find "${RUNNER_TEMP}/release" -mindepth 1 -maxdepth 1 -type d -name 'tama_m-*')
           python -m pip wheel --no-build-isolation --no-deps \
             --wheel-dir "${RUNNER_TEMP}/wheelhouse" \
             "${source_dir}" "${source_dir}/native/meep"
@@ -97,17 +97,17 @@ jobs:
         shell: micromamba-shell {0}
         run: >-
           python -c "from importlib.machinery import EXTENSION_SUFFIXES;
-          import importlib.util, os, pathlib, subprocess, tama;
-          package_dir = pathlib.Path(tama.__file__).parent;
+          import importlib.util, os, pathlib, subprocess, tama_m;
+          package_dir = pathlib.Path(tama_m.__file__).parent;
           assert (package_dir / 'py.typed').is_file();
           assert 'site-packages' in package_dir.parts;
-          origin = importlib.util.find_spec('tama_meep_native.native_sampler').origin;
+          origin = importlib.util.find_spec('tama_m_native.native_sampler').origin;
           print(origin);
           dynamic = subprocess.check_output(['readelf', '-d', origin], text=True);
           assert any(origin.endswith(suffix) for suffix in EXTENSION_SUFFIXES);
           assert '\u0024ORIGIN/../../..' in dynamic;
           assert os.environ['CONDA_PREFIX'] not in dynamic;
-          assert tama.native_sampler_available()"
+          assert tama_m.native_sampler_available()"
 
       - name: Verify validation environment
         shell: micromamba-shell {0}
@@ -213,12 +213,12 @@ jobs:
           mkdir -p "$RUNNER_TEMP/dist" "$RUNNER_TEMP/release"
           python -m build --no-isolation --outdir "$RUNNER_TEMP/dist"
           python -m twine check "$RUNNER_TEMP"/dist/*
-          wheel=("$RUNNER_TEMP"/dist/tama-*-py3-none-any.whl)
+          wheel=("$RUNNER_TEMP"/dist/tama_m-*-py3-none-any.whl)
           python -m pip install "${wheel[0]}"
-          tar -xzf "$RUNNER_TEMP"/dist/tama-*.tar.gz -C "$RUNNER_TEMP/release"
-          source_dir=$(find "$RUNNER_TEMP/release" -mindepth 1 -maxdepth 1 -type d -name 'tama-*')
+          tar -xzf "$RUNNER_TEMP"/dist/tama_m-*.tar.gz -C "$RUNNER_TEMP/release"
+          source_dir=$(find "$RUNNER_TEMP/release" -mindepth 1 -maxdepth 1 -type d -name 'tama_m-*')
           echo "TAMA_RELEASE_SOURCE=${source_dir}" >> "$GITHUB_ENV"
-          python -c "import importlib.util, pathlib, tama; assert importlib.util.find_spec('meep') is None; assert importlib.util.find_spec('tama_meep_native') is None; assert 'site-packages' in pathlib.Path(tama.__file__).parts"
+          python -c "import importlib.util, pathlib, tama_m; assert importlib.util.find_spec('meep') is None; assert importlib.util.find_spec('tama_m_native') is None; assert 'site-packages' in pathlib.Path(tama_m.__file__).parts"
       - name: Run installed package and import-isolation checks
         run: |
           cd "$TAMA_RELEASE_SOURCE"

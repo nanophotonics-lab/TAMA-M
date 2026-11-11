@@ -2,7 +2,7 @@ import meep as mp
 import numpy as np
 import pytest
 
-from tama.adaptive_chunking import AdaptiveAdjointChunkBalancer
+from tama_m.adaptive_chunking import AdaptiveAdjointChunkBalancer
 
 
 @pytest.mark.mpi4

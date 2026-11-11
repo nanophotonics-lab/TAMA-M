@@ -2,7 +2,7 @@ import meep as mp
 import numpy as np
 import pytest
 
-from tama.multi_tda_objective import MultiTDAObjective
+from tama_m.multi_tda_objective import MultiTDAObjective
 
 
 @pytest.mark.mpi4

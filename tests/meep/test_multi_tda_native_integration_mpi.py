@@ -6,9 +6,9 @@ import numpy as np
 import pytest
 import scipy.interpolate as spi
 
-import tama as tm
-import tama.multi_tda_objective as multi_tda_module
-from tama.sampling_grid import FastPointMonitor as _NativePointMonitor
+import tama_m as tm
+import tama_m.multi_tda_objective as multi_tda_module
+from tama_m.sampling_grid import FastPointMonitor as _NativePointMonitor
 
 
 class _LegacyPointMonitor:

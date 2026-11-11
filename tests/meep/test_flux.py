@@ -2,7 +2,7 @@ import meep as mp
 import numpy as np
 import pytest
 
-from tama.flux import (
+from tama_m.flux import (
     _validate_cylindrical_surface,
     flux_component_pairs,
     power_history,

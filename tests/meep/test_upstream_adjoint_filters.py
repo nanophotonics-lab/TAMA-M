@@ -20,7 +20,7 @@ import pytest
 from autograd import grad
 from autograd.extend import defvjp, primitive
 
-import tama as tm
+import tama_m as tm
 
 
 @pytest.mark.parametrize(

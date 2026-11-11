@@ -2,7 +2,7 @@ import meep as mp
 import numpy as np
 import pytest
 
-from tama.eigenmode import (
+from tama_m.eigenmode import (
     _coefficient_history_from_overlaps,
     _coefficient_overlap_pullback,
     _coefficient_projection_weights,
@@ -10,9 +10,9 @@ from tama.eigenmode import (
     coefficient_history_pullback,
     mode_power,
 )
-from tama.flux import flux_component_pairs
-from tama.multi_tda_objective import temporal_convolve_signal
-from tama.sampling_grid import FastPointMonitor
+from tama_m.flux import flux_component_pairs
+from tama_m.multi_tda_objective import temporal_convolve_signal
+from tama_m.sampling_grid import FastPointMonitor
 
 
 def _complex_positive_power_mode(normal, rng, n_points):
@@ -239,7 +239,7 @@ def test_contracted_pullback_matches_dense_projection_pullback():
 def test_native_overlap_monitor_matches_real_raw_history_with_complex_mode():
     if mp.count_processors() < 2:
         pytest.skip("requires at least two MPI ranks")
-    from tama.sampling_grid import FastEigenmodeOverlapMonitor
+    from tama_m.sampling_grid import FastEigenmodeOverlapMonitor
 
     source_position = mp.Vector3(-0.7, -0.2)
     positions = (

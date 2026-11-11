@@ -2,14 +2,14 @@ import meep as mp
 import numpy as np
 import pytest
 
-from tama.eigenmode import (
+from tama_m.eigenmode import (
     coefficient_history,
     coefficient_history_pullback,
     mode_power,
     sample_reference_mode,
 )
-from tama.flux import flux_component_pairs
-from tama.specs import EigenmodeCoefficientTarget
+from tama_m.flux import flux_component_pairs
+from tama_m.specs import EigenmodeCoefficientTarget
 
 
 def _positive_power_mode(normal, rng, n_points):

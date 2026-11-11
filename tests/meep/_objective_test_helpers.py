@@ -2,8 +2,8 @@
 
 import numpy as np
 
-from tama.native_design import _forward_derivative_into
-from tama.nyquist import _WindowedSincReconstructor
+from tama_m.native_design import _forward_derivative_into
+from tama_m.nyquist import _WindowedSincReconstructor
 
 
 class _FakeFields:

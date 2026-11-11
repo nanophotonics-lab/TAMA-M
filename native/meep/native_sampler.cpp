@@ -379,13 +379,13 @@ static std::complex<double> sample_component_local(meep::fields *fields,
 }
 
 static constexpr const char *COMPONENT_GRID_PLAN_CAPSULE =
-    "tama.native_sampler.ComponentGridPlan";
+    "tama_m.native_sampler.ComponentGridPlan";
 static constexpr const char *COMPONENT_POINT_PLAN_CAPSULE =
-    "tama.native_sampler.ComponentPointPlan";
+    "tama_m.native_sampler.ComponentPointPlan";
 static constexpr const char *EIGENMODE_OVERLAP_PLAN_CAPSULE =
-    "tama.native_sampler.EigenmodeOverlapPlan";
+    "tama_m.native_sampler.EigenmodeOverlapPlan";
 static constexpr const char *NATIVE_DESIGN_PLAN_CAPSULE =
-    "tama.native_sampler.NativeDesignPlan";
+    "tama_m.native_sampler.NativeDesignPlan";
 static constexpr long long NATIVE_SIGNAL_CHECK_INTERVAL = 64;
 
 struct SampleEntry {
@@ -6359,7 +6359,7 @@ static PyType_Slot tabulated_cubic_slots[] = {
 };
 
 static PyType_Spec tabulated_cubic_spec = {
-    "tama.native_sampler.TabulatedCubic",
+    "tama_m.native_sampler.TabulatedCubic",
     sizeof(TabulatedCubicObject),
     0,
     Py_TPFLAGS_DEFAULT,
@@ -6493,7 +6493,7 @@ static PyType_Slot tabulated_real_cubic_slots[] = {
 };
 
 static PyType_Spec tabulated_real_cubic_spec = {
-    "tama.native_sampler.TabulatedRealCubic",
+    "tama_m.native_sampler.TabulatedRealCubic",
     sizeof(TabulatedRealCubicObject),
     0,
     Py_TPFLAGS_DEFAULT,
@@ -6667,7 +6667,7 @@ static PyType_Slot tabulated_bspline_slots[] = {
 };
 
 static PyType_Spec tabulated_bspline_spec = {
-    "tama.native_sampler.TabulatedBSpline",
+    "tama_m.native_sampler.TabulatedBSpline",
     sizeof(TabulatedBSplineObject),
     0,
     Py_TPFLAGS_DEFAULT,
@@ -6735,7 +6735,7 @@ static PyType_Slot tabulated_real_bspline_slots[] = {
 };
 
 static PyType_Spec tabulated_real_bspline_spec = {
-    "tama.native_sampler.TabulatedRealBSpline",
+    "tama_m.native_sampler.TabulatedRealBSpline",
     sizeof(TabulatedRealBSplineObject),
     0,
     Py_TPFLAGS_DEFAULT,

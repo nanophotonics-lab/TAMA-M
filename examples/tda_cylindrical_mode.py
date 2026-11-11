@@ -13,7 +13,7 @@ import argparse
 import meep as mp
 import numpy as np
 
-import tama as tm
+import tama_m as tm
 
 
 def parse_args():

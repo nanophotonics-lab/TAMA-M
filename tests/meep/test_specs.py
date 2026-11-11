@@ -2,7 +2,7 @@ import numpy as np
 import meep as mp
 import pytest
 
-import tama as tm
+import tama_m as tm
 
 
 def test_design_grid_bundles_material_grid_coordinates_and_updates():

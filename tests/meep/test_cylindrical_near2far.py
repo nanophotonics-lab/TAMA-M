@@ -10,7 +10,7 @@ import meep as mp
 import numpy as np
 import pytest
 
-import tama as tm
+import tama_m as tm
 
 
 def _make_problem(m, sampling_interval=1):

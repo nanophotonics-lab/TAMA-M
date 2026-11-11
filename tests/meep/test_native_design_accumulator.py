@@ -1,7 +1,7 @@
 import numpy as np
 import pytest
 
-import tama.native_design as native_design
+import tama_m.native_design as native_design
 
 
 class _Design:

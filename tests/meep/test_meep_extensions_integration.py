@@ -4,7 +4,7 @@ import meep as mp
 import numpy as np
 import pytest
 
-import tama as tm
+import tama_m as tm
 
 
 def _problem(mirror):

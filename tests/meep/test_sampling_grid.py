@@ -3,8 +3,8 @@ from contextlib import contextmanager
 import numpy as np
 import pytest
 
-import tama as tm
-import tama.sampling_grid as sampling_grid
+import tama_m as tm
+import tama_m.sampling_grid as sampling_grid
 
 
 class _FakeFields:

@@ -2,7 +2,7 @@ import meep as mp
 import numpy as np
 import pytest
 
-from tama import native_sampler
+from tama_m import native_sampler
 
 
 def _local_values(offset: float) -> np.ndarray:

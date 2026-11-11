@@ -5,9 +5,9 @@ import meep as mp
 import numpy as np
 import pytest
 
-import tama as tm
-import tama.sampling_grid as sampling_grid
-from tama.sampling_grid import FastPointMonitor
+import tama_m as tm
+import tama_m.sampling_grid as sampling_grid
+from tama_m.sampling_grid import FastPointMonitor
 
 
 @pytest.mark.mpi2

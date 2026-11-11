@@ -2,9 +2,9 @@ import meep as mp
 import numpy as np
 import pytest
 
-import tama as tm
-from tama import native_sampler
-from tama.sampling_grid import FastPointMonitor, NativeDesignField
+import tama_m as tm
+from tama_m import native_sampler
+from tama_m.sampling_grid import FastPointMonitor, NativeDesignField
 
 _RUN_UNTIL = 0.35
 _DT = 0.05

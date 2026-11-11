@@ -16,8 +16,8 @@ import numpy as np
 import pytest
 from scipy.ndimage import gaussian_filter
 
-from tama import DesignGrid
-from tama.sampling_grid import _prepare_native_material
+from tama_m import DesignGrid
+from tama_m.sampling_grid import _prepare_native_material
 
 
 def _prepare(sim, grid, mode, shape):

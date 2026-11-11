@@ -1,9 +1,9 @@
 import meep as mp
 import numpy as np
 
-import tama as tm
-import tama.nyquist as nyquist_module
-from tama.nyquist import (
+import tama_m as tm
+import tama_m.nyquist as nyquist_module
+from tama_m.nyquist import (
     _aligned_run_until,
     _monitor_history_stop,
     _WindowedSincReconstructor,

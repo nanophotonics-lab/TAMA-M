@@ -2,7 +2,7 @@ import meep as mp
 import numpy as np
 import pytest
 
-from tama.sampling_grid import FastPointMonitor
+from tama_m.sampling_grid import FastPointMonitor
 
 
 def _make_simulation(m=1):
