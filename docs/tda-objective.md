@@ -1,99 +1,91 @@
 # TDAObjective
 
-This guide describes TAMA-M. See the [Python API](api.md) for imports and evaluation methods.
+Use `TDAObjective` for one field, flux, eigenmode, or near-to-far target. Temporal targets use the unfiltered monitor samples.
 
-## Example
+## Simulation and design
 
-A point-target adjoint setup:
+This 2D example sends an electric-field pulse through a square with 64 material weights. Run this block before the examples that refer to this scene.
 
 ```python
-design = tm.DesignGrid(
-    material_grid=design_variables,
-    center=design_center,
-    size=design_region_size,
-    shape=(nx, ny),
-    background=air,
-    design_material=design_material,
-)
+import meep as mp
+import numpy as np
+import tama_m as tm
 
+rho = np.full(8 * 8, 0.5)
+design = mp.Block(
+    center=mp.Vector3(),
+    size=mp.Vector3(1, 1),
+    material=mp.MaterialGrid(mp.Vector3(8, 8), mp.air, mp.Medium(epsilon=4)),
+)
 simulation = tm.SimulationSpec(
-    cell_size=cell_size,
-    boundary_layers=pml_layers,
-    geometry=geometry,
-    sources=fwd_sources,
-    resolution=resolution,
-    geometry_center=geometry_center,
-    eps_averaging=False,
+    cell_size=mp.Vector3(4, 3),
+    resolution=20,
+    boundary_layers=[mp.PML(0.5)],
+    geometry=[design],
+    sources=[
+        mp.Source(
+            mp.GaussianSource(frequency=0.75, fwidth=0.5),
+            component=mp.Ez,
+            center=mp.Vector3(-1, 0),
+        )
+    ],
 )
+```
 
-target = tm.PointTarget(
-    position=monitor_position,
-    component=mp.Ez,
-    adjoint_source_size=adjoint_source_size,
-    adjoint_source_amplitude=1.0,
-)
+## Evaluate a point target
 
-# A regional objective may be substituted without changing the driver:
-# target = tm.FieldRegionTarget(
-#     positions=sample_positions,
-#     component=mp.Ez,
-#     sample_shape=(ny, nx),
-#     spatial_weights=quadrature_weights,
-# )
+Place a monitor on the far side of the design. The default objective here is
+`0.5 * dt * sum(abs(ez)**2)`. The returned gradient contains one entry per material weight.
 
-
-tda = tm.TDAObjective(
+```python
+target = tm.FieldTarget(mp.Vector3(1, 0), mp.Ez)
+problem = tm.TDAObjective(
     design=design,
     simulation=simulation,
     target=target,
-    t_final=T_f,
-    resolution=resolution,
+    t_final=50,
 )
-
-fom, gradient = tda.fom_and_grad(x)
+value, gradient = problem.fom_and_grad(rho)
+print(value, gradient.shape)
 ```
 
-The default point-target objective is:
+## Supply an objective
 
-```text
-0.5 * integral |u_monitor(t)|^2 dt
+For a `FieldTarget`, the callback receives one history array per component in the requested order, followed by the Meep time step `dt`.
+For a `Near2FarTarget`, the callback receives `(far_fields, dt)`. The last axis of `far_fields` contains the selected components in the requested order.
+Use `autograd.numpy` for operations that TAMA-M differentiates. For example, this callback integrates the fourth power of the field magnitude.
+
+```python
+import autograd.numpy as npa
+
+
+def fourth_power(ez, dt):
+    return dt * npa.sum(npa.abs(ez) ** 4)
+
+
+problem = tm.TDAObjective(
+    design=design,
+    simulation=simulation,
+    target=target,
+    t_final=50,
+    objective=fourth_power,
+)
+value, gradient = problem.fom_and_grad(rho)
 ```
 
-Here, `u_monitor` is the selected electric or magnetic field component. A
-`FieldRegionTarget` instead sums the configured spatial weights times the
-squared magnitude of the regional field samples. A `FluxTarget` instead uses
-`integral P(t) dt`, where `P` is the signed power trace defined in the
-[`FluxTarget` section](targets.md#flux-targets). An
-`EigenmodeCoefficientTarget` uses `integral |a(t)|^2 dt`.
-`Near2FarTarget` uses the spectral intensity defined in the
-[near-to-far target guide](targets.md#near-to-far-targets).
-For a custom scalar objective, pass `fom_fn(monitor_history, sample_dt)`.
-Use autograd-compatible operations or supply its derivative through
-`adjoint_signal_fn`. The table below lists the callback shapes.
+A custom objective must return a scalar. TAMA-M takes its real part and warns once if the imaginary part is nonzero.
+To supply the derivative yourself, pass both `objective` and `adjoint_signal_fn`.
+Each returned array `q` must match its input history `u` and satisfy
+`delta J = dt * Re(sum(q * delta u))`. Sum over all inputs for a multi-component field target.
+For `fourth_power`, the manual derivative is `4 * abs(ez)**2 * conj(ez)`. A flux derivative must be real.
 
-## Inputs
+## Simulation settings
 
-| Input | Meaning |
-| --- | --- |
-| `design` / `designs` | One `DesignGrid`, or an ordered sequence of independent nonoverlapping regions. Supply only one argument. The design vector and gradient concatenate flattened region arrays in that order. Required when computing a gradient; optional for value-only evaluation. |
-| `simulation` | Optional `SimulationSpec`. Fills `sim_factory` and `resolution`. Its direct `make` path enables exact indexed target transposes and is required for regional, flux, eigenmode, and near-to-far gradients. Tensor/averaging and Cartesian mirror restrictions are described in the [design guide](design-gradients.md). It is also required for cylindrical gradients and supplies their forward mode `m`. |
-| `reuse_simulation` | Reuse the forward `Simulation` for the adjoint run when explicitly set to `True`. Default is `False`; near-to-far targets always reuse it, including when this option is `False`. Requires restart-safe, time-invariant media. A cylindrical reuse changes the mode from `m` to `-m`. |
-| `target` | Optional `PointTarget`, `FieldRegionTarget`, `FluxTarget`, `EigenmodeCoefficientTarget`, or `Near2FarTarget`. Point targets fill the point/source settings. Flux and eigenmode targets combine electric and magnetic sources in one adjoint run. Cylindrical surface targets require radial or axial normals and explicit `2*pi*r` quadrature; cylindrical eigenmode targets also require fixed reference fields and matching `reference_m`. See the [target guide](targets.md) for geometry and normalization. |
-| `update_design` | Function that writes the flat design vector into the Meep design object. Usually calls `MaterialGrid.update_weights(...)`. |
-| `t_final` | Forward simulation end time. |
-| `sim_factory` | Function returning `mp.Simulation`. Called with no argument for the forward run and with an adjoint source list for the adjoint run. Arbitrary factories use ordinary Cartesian `mp.Source` injection and do not support cylindrical gradient evaluation. |
-| `monitor_position` | Physical point where the forward monitor signal is sampled and where the adjoint source is placed. The indexed path injects the exact transpose of the native Yee-grid point interpolation. Cylindrical targets use `(r, 0, z)` with `r >= 0`, may lie on or near `r=0`, and include modal axis parity in the transpose. |
-| `component` | Meep monitor/source component. The native path maps 2D TMz to `Ez`, 2D TEz to `Ex`/`Ey`, 3D scalar-isotropic designs to `Ex`/`Ey`/`Ez`, and cylindrical targets according to the [design-gradient component table](design-gradients.md#supported-components). |
-| `adjoint_source_size` | Meep source size for the adjoint source. Defaults to `mp.Vector3()`, which selects exact indexed injection for direct `SimulationSpec` use. An explicit nonzero Cartesian size or `source_boundary_mode="finite"` selects ordinary `mp.Source`; eligible axes may then be regularized if layout-first placement fails. Cylindrical gradients require zero size. |
-| `adjoint_source_amplitude` | Logical adjoint-source amplitude. Gradient evaluation requires `1.0`; Cartesian adaptive finite-source fallback applies its effective density normalization internally. Other finite values are accepted only for value-only evaluation. |
-| `fom_fn` | Optional scalar objective `fom_fn(monitor_history, sample_dt)`. Point history has shape `(time,)`; regional history uses time as the first axis and `sample_shape` as the remaining axes; flux history is a real `(time - 1,)` signed-power trace; and eigenmode history is a complex `(time - 1,)` coefficient. For near-to-far targets, the first argument is a complex `(n_far_points, n_frequencies, 6)` spectral array instead of a time history. |
-| `adjoint_signal_fn` | Optional manual bilinear covector described in the [objective convention](targets.md#objective-conventions-and-weights). Requires `fom_fn` and must return the same shape as the callback data. A flux-history covector must be real. Near-to-far spectral covectors retain the `dt` convention described in the [near-to-far target guide](targets.md#near-to-far-targets). |
-| `dt` | Expected Meep time step. The initialized simulation's `fields.dt` is authoritative; an explicit value must match it and is otherwise only a fallback for simulation doubles without `fields.dt`. |
-| `resolution` | Used with the simulation's Courant factor to infer a fallback time step only when the initialized simulation does not expose `fields.dt` and `dt` is omitted. |
-| `sampling_interval` | Dimensionless stride in Meep steps between stored design-grid forward-field samples. Point, regional, and constituent flux/eigenmode field histories remain full rate. Default is `1`. See [sparse Nyquist reconstruction](multi-tda-objective.md#sparse-design-history-reconstruction). |
-| `max_frequency` | Optional maximum relevant frequency in Meep inverse-time units. Computes the design-grid interval from the Nyquist criterion; cannot be combined with `sampling_interval > 1`. |
-| `reconstruction_window` | Window applied to the finite sinc reconstruction. Canonical names and accepted aliases are listed in the [sparse reconstruction section](multi-tda-objective.md#sparse-design-history-reconstruction). Default is `kaiser`. |
-| `reconstruction_window_params` | Optional reconstruction-window parameters. Only `kaiser` accepts `{"beta": value}`; its default beta is `6`. |
-| `reconstruction_half_width` | Number of sparse samples on each side of the finite sinc support. Default is `64`. |
-| `history_dtype` | Real or complex floating dtype requested for temporary histories. Default `np.complex128` resolves to `np.float64` when Meep uses real forward fields; complex forward fields require a complex dtype. Native design histories are rank-local disk-backed memory maps, while target histories remain in memory. |
-| `chunk_balancer` | Default `"auto"` creates an `AdaptiveAdjointChunkBalancer` for a direct `SimulationSpec` with `chunk_layout=None`. Mirrors and near-to-far targets disable it and reject explicit balancers. Pass `None` to opt out or an instance for custom settings. See the [MPI guide](mpi.md) for source constraints, topology preservation, and calibration over three to eight gradient evaluations. |
+- Set `t_final` in Meep time units to capture the physical response. The initialized Meep simulation supplies `dt`.
+- The default `sampling_interval=1` stores design fields every time step. Use `max_frequency` to choose a Nyquist stride or set a stride explicitly. Target histories retain the full sample rate. See [design gradients](design-gradients.md).
+- Sparse histories use windowed-sinc reconstruction. `reconstruction_window` defaults to `"kaiser"` with `reconstruction_window_params={"beta": 6}`. `reconstruction_half_width=64` uses 64 stored samples on each side.
+- The default `history_dtype` is `numpy.complex128`. Real Meep fields use the corresponding real dtype. Complex fields require a complex dtype.
+- Use `simulation=SimulationSpec(...)` for regional, flux, eigenmode, or cylindrical gradients and for near-to-far evaluations. A custom `sim_factory` can construct separate Cartesian simulations for a point target.
+- TAMA-M manages the adjoint simulation automatically. The built-in builder can restart the forward simulation when all geometry materials are Meep `Medium` or `MaterialGrid` objects. Near-to-far gradients always reuse the forward mesh.
+
+[Target shapes and normalization](targets.md) · [Evaluation methods](api.md) · [Broadband objectives](broadband-tda-objective.md)

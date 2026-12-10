@@ -8,9 +8,10 @@ import numpy as np
 from numpy.typing import NDArray
 from typing import Any, Mapping, Optional, Sequence
 
-from . import native_sampler
+from . import native_sampler, native_sampler_available
+from .coords import _meep_dimensions
 
-_NATIVE_API_VERSION = 17
+_NATIVE_API_VERSION = 18
 _REQUIRED_NATIVE_OPERATIONS = (
     "create_component_grid_plan",
     "sample_component_grid_plan_allreduced",
@@ -102,7 +103,8 @@ def _require_native_sampler() -> None:
         )
         raise RuntimeError(
             "TAMA native sampler is incompatible on one or more active "
-            "Meep ranks; reinstall TAMA from the active Meep/MPI "
+            "Meep ranks. Reinstall tama-m-native from the TAMA-M/native directory "
+            "that matches this TAMA-M version in the active Meep/MPI conda "
             f"environment{details}"
         )
 
@@ -118,13 +120,15 @@ def _handle_native_sampler_failure(operation: str, exc: Exception) -> None:
     raise RuntimeError(message) from exc
 
 
-def native_sampler_available() -> bool:
-    """Return whether this rank has the required native sampler API."""
-    return _native_sampler_compatible
-
-
 def history_storage_dtype(sim: mp.Simulation, requested_dtype) -> np.dtype:
-    """Resolve a history dtype from Meep's initialized field representation."""
+    """Resolve a history dtype from Meep's initialized field representation.
+
+    Args:
+        sim: Meep simulation. The function initializes fields if necessary.
+        requested_dtype: NumPy floating or complex floating dtype. Real
+            Meep fields use its real precision. Complex fields require a
+            complex dtype.
+    """
     dtype = np.dtype(requested_dtype)
     if not (
         np.issubdtype(dtype, np.floating) or np.issubdtype(dtype, np.complexfloating)
@@ -164,7 +168,13 @@ def make_native_tabulated_cubic(
     breaks: NDArray[np.float64],
     coefficients: NDArray[np.complex128],
 ):
-    """Create a native complex cubic callable."""
+    """Create a native complex cubic callable.
+
+    Args:
+        breaks: Increasing interval boundaries of shape (n + 1,).
+        coefficients: Complex polynomial coefficients of shape (4, n), in
+            descending powers of time relative to each interval's start.
+    """
     _require_native_sampler()
     try:
         return native_sampler.create_tabulated_cubic(
@@ -180,7 +190,13 @@ def make_native_tabulated_real_cubic_bank(
     breaks: NDArray[np.float64],
     coefficients: NDArray[np.float64],
 ):
-    """Create real cubic callables sharing one breakpoint/coefficient bank."""
+    """Create one real cubic callable per channel.
+
+    Args:
+        breaks: Shared increasing interval boundaries of shape (n + 1,).
+        coefficients: Real polynomial coefficients of shape (4, n, channels),
+            in descending powers of time relative to each interval's start.
+    """
     _require_native_sampler()
     try:
         return tuple(
@@ -198,7 +214,14 @@ def make_native_tabulated_bspline_bank(
     knots: NDArray[np.float64],
     coefficients: NDArray[np.complex128],
 ):
-    """Create complex B-spline callables sharing knots and coefficients."""
+    """Create complex cubic B-spline callables with shared knots.
+
+    Args:
+        knots: Cubic B-spline knots of shape (n + 4,), with each endpoint
+            repeated four times and strictly increasing interior knots.
+        coefficients: Complex B-spline coefficients of shape (n, channels),
+            with one column per callable.
+    """
     _require_native_sampler()
     try:
         return tuple(
@@ -216,7 +239,14 @@ def make_native_tabulated_real_bspline_bank(
     knots: NDArray[np.float64],
     coefficients: NDArray[np.float64],
 ):
-    """Create real B-spline callables sharing knots and coefficients."""
+    """Create real cubic B-spline callables with shared knots.
+
+    Args:
+        knots: Cubic B-spline knots of shape (n + 4,), with each endpoint
+            repeated four times and strictly increasing interior knots.
+        coefficients: Real B-spline coefficients of shape (n, channels),
+            with one column per callable.
+    """
     _require_native_sampler()
     try:
         return tuple(
@@ -234,7 +264,13 @@ def make_native_tabulated_real_bspline_bank(
 
 
 def shift_native_tabulated_bspline(source, time_shift: float):
-    """Return a native view evaluating `source(time - time_shift)`."""
+    """Return a native view evaluating `source(time - time_shift)`.
+
+    Args:
+        source: Native real or complex tabulated B-spline callable.
+        time_shift: Finite offset in Meep time units. Positive values delay
+            the waveform.
+    """
     _require_native_sampler()
     try:
         return native_sampler.shift_tabulated_bspline(
@@ -247,7 +283,12 @@ def shift_native_tabulated_bspline(source, time_shift: float):
 
 
 def merge_indexed_sourcedata(source_data: Sequence[Any]):
-    """Pack singleton indices sharing one component and chunk."""
+    """Pack singleton indices sharing one component and chunk.
+
+    Args:
+        source_data: Nonempty sequence of Meep sourcedata objects. Each must
+            contain one field index for the same component and field chunk.
+    """
     _require_native_sampler()
     merged = mp.sourcedata()
     try:
@@ -261,29 +302,22 @@ def merge_indexed_sourcedata(source_data: Sequence[Any]):
     return merged
 
 
-def _simulation_has_symmetry(sim: mp.Simulation) -> bool:
-    return bool(getattr(sim, "symmetries", []))
-
-
-def _require_no_meep_symmetries(sim: mp.Simulation) -> None:
-    """Accept Cartesian Mirror reductions supported by exact native sampling."""
+def _validate_meep_symmetries(sim: mp.Simulation) -> None:
+    """Allow Cartesian mirror symmetries on distinct axes with phase +1 or -1."""
     symmetries = tuple(getattr(sim, "symmetries", ()))
     if not symmetries:
         return
-    if (
-        getattr(sim, "is_cylindrical", False)
-        or getattr(sim, "dimensions", 2) == mp.CYLINDRICAL
-    ):
+    dimensions = _meep_dimensions(sim)
+    if dimensions == mp.CYLINDRICAL:
         raise ValueError("explicit Mirror symmetries require Cartesian simulations")
+    axes = {1: (mp.Z,), 2: (mp.X, mp.Y), 3: (mp.X, mp.Y, mp.Z)}
     directions = set()
     for symmetry in symmetries:
         if not isinstance(symmetry, mp.Mirror) or symmetry.phase not in (-1, 1):
             raise ValueError(
                 "TAMA supports only mp.Mirror symmetries with phase +1 or -1"
             )
-        if symmetry.direction not in (
-            (mp.X, mp.Y) if getattr(sim, "dimensions", 2) == 2 else (mp.X, mp.Y, mp.Z)
-        ):
+        if symmetry.direction not in axes.get(dimensions, ()):
             raise ValueError(
                 "Mirror direction must be an active Cartesian simulation axis"
             )
@@ -310,11 +344,11 @@ def _validate_mirror_design(sim, design) -> None:
             and weights.shape[axis] % 2
         ):
             raise ValueError(
-                "averaged Mirror designs require an even grid size along each reflected axis (or size 1); an odd center interpolation knot has a one-sided interface normal"
+                "averaged Mirror designs require an even grid size along each reflected axis (or size 1). An odd center interpolation knot has a one-sided interface normal"
             )
         if not np.isclose(center[axis], mirror_center[axis], rtol=0, atol=1e-12):
             raise ValueError(
-                "each design Block must be invariant under every Mirror; exchanging independent regions is unsupported"
+                "each design Block must be invariant under every Mirror. Exchanging independent regions is unsupported"
             )
         if axis < weights.ndim and not np.allclose(
             weights, np.flip(weights, axis), rtol=0, atol=1e-12
@@ -345,15 +379,21 @@ class _NativePlanFieldsGuard:
             _handle_native_sampler_failure(
                 "plan lifetime validation",
                 RuntimeError(
-                    "cached native plan is stale because Meep fields were replaced; "
-                    "create a new TAMA monitor or design-field wrapper"
+                    "cached native plan is stale because Meep fields were replaced. "
+                    "Create a new TAMA monitor or design-field wrapper"
                 ),
             )
         return fields
 
 
 class FastPointMonitor(_NativePlanFieldsGuard):
-    """Sample fixed Cartesian or cylindrical points with native reduction."""
+    """Sample fixed Cartesian or cylindrical points with native reduction.
+
+    Args:
+        sim: Initialized Meep simulation that owns the field arrays.
+        component: Meep field component to sample.
+        positions: Ordered sample positions in the simulation coordinates.
+    """
 
     def __init__(
         self,
@@ -371,7 +411,7 @@ class FastPointMonitor(_NativePlanFieldsGuard):
             or getattr(sim, "dimensions", None) == mp.CYLINDRICAL
         )
         _require_native_sampler()
-        _require_no_meep_symmetries(sim)
+        _validate_meep_symmetries(sim)
         if getattr(sim, "dimensions", 2) not in (2, 3, mp.CYLINDRICAL):
             raise ValueError(
                 "native point monitoring requires a 2D, 3D, or cylindrical simulation"
@@ -495,7 +535,11 @@ class FastPointMonitor(_NativePlanFieldsGuard):
             raise
 
     def sample_history_into(self, destination: np.ndarray) -> None:
-        """Write one history row, deferring MPI reduction when supported."""
+        """Write one history row, deferring MPI reduction when supported.
+
+        Args:
+            destination: Writable one-dimensional row with one entry per selected point.
+        """
         destination_array = np.asarray(destination)
         history_width = (
             len(self.positions)
@@ -550,7 +594,11 @@ class FastPointMonitor(_NativePlanFieldsGuard):
             destination_array[:] = native_destination
 
     def configure_history_indices(self, indices) -> np.ndarray:
-        """Restrict subsequent local history sampling to selected points."""
+        """Restrict subsequent local history sampling to selected points.
+
+        Args:
+            indices: Distinct indices into the monitor positions, in output order.
+        """
         if self._history_indices is not None:
             raise RuntimeError("point-monitor history indices are already configured")
         history_indices = np.asarray(indices, dtype=np.int64).reshape(-1)
@@ -580,14 +628,25 @@ class FastPointMonitor(_NativePlanFieldsGuard):
         self,
         local_history: np.ndarray,
     ) -> np.ndarray:
-        """Combine and consume rank-local monitor history once."""
+        """Combine and consume rank-local monitor history once.
+
+        Args:
+            local_history: Array of local field samples to sum across ranks in place.
+        """
         if np.issubdtype(np.asarray(local_history).dtype, np.floating):
             return FastFieldGrid.reduce_real_inplace(local_history)
         return FastFieldGrid.reduce_inplace(local_history)
 
 
 class FastEigenmodeOverlapMonitor:
-    """Accumulate a fixed modal projection without storing point histories."""
+    """Accumulate a fixed modal projection without storing point histories.
+
+    Args:
+        sim: Initialized Meep simulation that owns the field arrays.
+        positions: Ordered positions on the modal cross section.
+        electric_weights: Electric projection weights per component, in position order.
+        magnetic_weights: Magnetic projection weights per component, in position order.
+    """
 
     def __init__(
         self,
@@ -599,9 +658,9 @@ class FastEigenmodeOverlapMonitor:
         self.positions = tuple(positions)
         if not self.positions:
             raise ValueError("eigenmode overlap monitor requires positions")
-        if not electric_weights or not magnetic_weights:
+        if not electric_weights and not magnetic_weights:
             raise ValueError(
-                "eigenmode overlap monitor requires electric and magnetic weights"
+                "eigenmode overlap monitor requires at least one component"
             )
         overlap = set(electric_weights).intersection(magnetic_weights)
         if overlap:
@@ -660,7 +719,11 @@ class FastEigenmodeOverlapMonitor:
         return self.plan
 
     def sample_history_into(self, destination: np.ndarray) -> None:
-        """Write one rank-local `[electric, magnetic]` overlap row."""
+        """Write one rank-local `[electric, magnetic]` overlap row.
+
+        Args:
+            destination: Writable pair of complex values in electric, magnetic order.
+        """
         destination_array = np.asarray(destination)
         if destination_array.shape != (2,):
             raise ValueError(
@@ -694,7 +757,11 @@ class FastEigenmodeOverlapMonitor:
             destination_array[:] = native_destination
 
     def reduce_history(self, local_history: np.ndarray) -> np.ndarray:
-        """Combine and consume a rank-local complex overlap history once."""
+        """Combine and consume a rank-local complex overlap history once.
+
+        Args:
+            local_history: Array of electric and magnetic overlap traces to sum across ranks.
+        """
         return FastFieldGrid.reduce_inplace(local_history)
 
     def indexed_transpose_stencils(self):
@@ -791,7 +858,7 @@ class FastFieldGrid(_NativePlanFieldsGuard):
 
         Local-complete points have their full interpolation support on this MPI
         rank, so both forward and adjoint fields can be multiplied locally.
-        Boundary points are not fully owned by any rank; only ranks that
+        Boundary points are not fully owned by any rank. Only ranks that
         contribute to their interpolation support keep those forward values and
         later contribute their local adjoint fields.
 
@@ -840,9 +907,13 @@ class FastFieldGrid(_NativePlanFieldsGuard):
         In MPI, this method is collective over the native support
         communicators. Every active rank must call it in the same order and
         pass the per-rank index arrays returned by
-        :meth:`history_sampling_indices`. Caller-selected MPI subsets or
+        `history_sampling_indices()`. Caller-selected MPI subsets or
         orderings are unsupported because supporting ranks must enter each
         reduction with identical point order.
+
+        Args:
+            local_indices: Flat sample indices with unique ownership on this rank.
+            boundary_indices: Flat indices that require a sum across supporting ranks.
         """
         local_indices = self._flat_index_array(local_indices)
         boundary_indices = self._flat_index_array(boundary_indices)
@@ -884,8 +955,13 @@ class FastFieldGrid(_NativePlanFieldsGuard):
         """Sample one history row directly into a caller-provided array.
 
         The MPI collective contract is the same as for
-        :meth:`sample_history_values`: use the arrays returned by
-        :meth:`history_sampling_indices` on every active rank.
+        `sample_history_values()`: use the arrays returned by
+        `history_sampling_indices()` on every active rank.
+
+        Args:
+            local_indices: Flat sample indices with unique ownership on this rank.
+            boundary_indices: Flat indices that require a sum across supporting ranks.
+            destination: Writable row for the local samples followed by the boundary samples.
         """
         local_indices = self._flat_index_array(local_indices)
         boundary_indices = self._flat_index_array(boundary_indices)
@@ -927,7 +1003,7 @@ class FastFieldGrid(_NativePlanFieldsGuard):
         """Sample the field and multiply it by a grid-shaped factor.
 
         Args:
-            multiplier: Array broadcastable to `self.shape`.
+            multiplier: Array with shape `self.shape`.
 
         Returns:
             `sample() * multiplier` as a complex grid.
@@ -1005,7 +1081,11 @@ class FastFieldGrid(_NativePlanFieldsGuard):
             raise
 
     def configure_accumulation_indices(self, indices: NDArray[np.int64]) -> bool:
-        """Cache fixed flat indices in the native sample plan."""
+        """Cache fixed flat indices in the native sample plan.
+
+        Args:
+            indices: Flat grid indices in the order used for subsequent field products.
+        """
         try:
             native_sampler.configure_component_grid_plan_accumulation(
                 self.ensure_plan(),
@@ -1024,7 +1104,12 @@ class FastFieldGrid(_NativePlanFieldsGuard):
         values: NDArray[np.complex128],
         accumulator: NDArray[np.complex128],
     ) -> bool:
-        """Accumulate values using indices cached by the native sample plan."""
+        """Accumulate values using indices cached by the native sample plan.
+
+        Args:
+            values: Forward samples in the configured index order.
+            accumulator: Gradient buffer updated in place.
+        """
         try:
             native_sampler.accumulate_component_product_plan_configured_local_inplace(
                 self.ensure_plan(),
@@ -1049,6 +1134,11 @@ class FastFieldGrid(_NativePlanFieldsGuard):
 
         Returns `False` when the native plan only initialized its previous
         field cache and `True` after an accumulation.
+
+        Args:
+            values: Forward samples in the configured index order.
+            accumulator: Gradient buffer updated in place.
+            dt: Positive time interval between consecutive adjoint field samples.
         """
         try:
             return bool(
@@ -1099,7 +1189,12 @@ class FastFieldGrid(_NativePlanFieldsGuard):
 
     @staticmethod
     def reduce_inplace(local_grid: np.ndarray) -> np.ndarray:
-        """MPI-sum a writable rank-local complex grid with buffer reuse."""
+        """Return the MPI sum of a rank-local complex grid.
+
+        Args:
+            local_grid: Input grid. Use the returned array because conversion
+                may require a copy.
+        """
         _require_native_sampler()
         local_dtype = np.asarray(local_grid).dtype
         native_dtype = (
@@ -1120,7 +1215,12 @@ class FastFieldGrid(_NativePlanFieldsGuard):
 
     @staticmethod
     def reduce_real_inplace(local_grid: np.ndarray) -> np.ndarray:
-        """MPI-sum a writable real grid with active-group buffer reuse."""
+        """Return the MPI sum of a rank-local real grid.
+
+        Args:
+            local_grid: Input grid. Use the returned array because conversion
+                may require a copy.
+        """
         _require_native_sampler()
         local_dtype = np.asarray(local_grid).dtype
         native_dtype = (
@@ -1141,7 +1241,7 @@ class FastFieldGrid(_NativePlanFieldsGuard):
 
 
 def _native_design_call(operation: str, function, *args):
-    """Call an exact-design native operation without unsafe MPI fallback."""
+    """Call the native design operation and report a failure on the failing rank."""
     try:
         return function(*args)
     except Exception as exc:
@@ -1197,7 +1297,7 @@ def _requires_all_material_components(sim, design) -> bool:
     if (
         design.dimensions != 2
         or getattr(design, "is_cylindrical", False)
-        or getattr(sim, "dimensions", None) != 2
+        or _meep_dimensions(sim) != 2
     ):
         return True
     k_point = getattr(sim, "k_point", None)
@@ -1235,7 +1335,7 @@ def _requires_all_material_components(sim, design) -> bool:
 
 def _validate_native_material_grid(grid) -> None:
     """Reject unsupported tensors before Meep can abort or discard components."""
-    # MaterialGrid encodes U_DEFAULT as 3; Meep does not export a Python enum.
+    # MaterialGrid encodes U_DEFAULT as 3. Meep does not export a Python enum.
     if grid.grid_type != 3 or grid.damping != 0:
         raise ValueError("native material gradients require U_DEFAULT and damping=0")
     if (
@@ -1304,7 +1404,7 @@ def _validate_native_material_grid(grid) -> None:
 
 def _prepare_native_material(sim, design) -> None:
     """Install tensor MaterialGrid averaging before Meep constructs fields."""
-    _require_no_meep_symmetries(sim)
+    _validate_meep_symmetries(sim)
     designs = () if design is None else tuple(getattr(design, "designs", (design,)))
     for region in designs:
         _validate_mirror_design(sim, region)
@@ -1331,12 +1431,12 @@ def _prepare_native_material(sim, design) -> None:
                 "MaterialGrid averaging requires an uninitialized Simulation "
                 "or initialization with subpixel_tol<=1e-8"
             )
-        # The material FD step is 1e-5; loose quadrature can dominate its signal.
+        # The material FD step is 1e-5. Loose quadrature can dominate its signal.
         sim.subpixel_tol = 1.0e-8
     tensor_averaging = bool(sim.eps_averaging) and any(
         grid.do_averaging
         and (
-            sim._infer_dimensions(sim.k_point) == 3
+            _meep_dimensions(sim) == 3
             or not _is_isotropic_design_medium(grid.medium1)
             or not _is_isotropic_design_medium(grid.medium2)
         )
@@ -1354,8 +1454,8 @@ def _prepare_native_material(sim, design) -> None:
         return
     if sim.fields is not None:
         raise ValueError(
-            "3D or anisotropic MaterialGrid averaging requires an uninitialized Simulation; "
-            "let TAMA initialize the simulation returned by the factory"
+            "3D or anisotropic MaterialGrid averaging requires an uninitialized Simulation. "
+            "Let TAMA initialize the simulation returned by the factory"
         )
     _require_native_sampler()
     if sim.structure is None:
@@ -1383,9 +1483,16 @@ def _native_design_components(sim, design, components):
 
 
 def _native_design_gradient_scale(sim, design) -> float:
-    return (
-        1.0 if _uses_material_jacobian(sim, design) else float(design.material_factor)
-    )
+    if _uses_material_jacobian(sim, design):
+        return 1.0
+    grid = design.material_grid
+    return float(grid.medium2.epsilon_diag.x) - float(grid.medium1.epsilon_diag.x)
+
+
+def _require_axis_aligned_block(block):
+    axes = [(axis.x, axis.y, axis.z) for axis in (block.e1, block.e2, block.e3)]
+    if not np.allclose(axes, np.eye(3), rtol=0, atol=1e-12):
+        raise ValueError("exact native design sampling requires an axis-aligned Block")
 
 
 class NativeDesignField(_NativePlanFieldsGuard):
@@ -1413,12 +1520,10 @@ class NativeDesignField(_NativePlanFieldsGuard):
             or getattr(sim, "dimensions", None) == mp.CYLINDRICAL
         )
         if design_is_cylindrical != simulation_is_cylindrical:
-            raise ValueError(
-                "DesignGrid coordinate system must match the Meep simulation"
-            )
+            raise ValueError("design coordinate system must match the Meep simulation")
         if design_is_cylindrical and component not in (mp.Er, mp.Ep, mp.Ez):
             raise ValueError("cylindrical native design plans require Er, Ep, or Ez")
-        _require_no_meep_symmetries(sim)
+        _validate_meep_symmetries(sim)
         _prepare_native_material(sim, design)
         k_point = getattr(sim, "k_point", None)
         if (
@@ -1437,7 +1542,7 @@ class NativeDesignField(_NativePlanFieldsGuard):
             getattr(sim, "fields", None) is not None
             and int(getattr(sim, "dimensions", design.dimensions)) != design.dimensions
         ):
-            raise ValueError("DesignGrid dimensionality must match the Meep simulation")
+            raise ValueError("design dimensionality must match the Meep simulation")
         matching_objects = [
             obj
             for obj in getattr(sim, "geometry", ())
@@ -1448,18 +1553,7 @@ class NativeDesignField(_NativePlanFieldsGuard):
                 "exact native design sampling requires one MaterialGrid-backed Block"
             )
         block = matching_objects[0]
-        expected_vectors = (
-            (block.e1, (1.0, 0.0, 0.0)),
-            (block.e2, (0.0, 1.0, 0.0)),
-            (block.e3, (0.0, 0.0, 1.0)),
-        )
-        if any(
-            not np.allclose((axis.x, axis.y, axis.z), expected, rtol=0.0, atol=1e-12)
-            for axis, expected in expected_vectors
-        ):
-            raise ValueError(
-                "exact native design sampling requires an axis-aligned Block"
-            )
+        _require_axis_aligned_block(block)
         if design_is_cylindrical:
             active_axes = (("x", mp.R), ("z", mp.Z))
         elif design.dimensions == 3:
@@ -1480,7 +1574,9 @@ class NativeDesignField(_NativePlanFieldsGuard):
             rtol=0.0,
             atol=1e-12,
         ):
-            raise ValueError("DesignGrid center/size must match its MaterialGrid Block")
+            raise ValueError(
+                "design region center/size must match its MaterialGrid Block"
+            )
         cell_center = getattr(sim, "geometry_center", mp.Vector3())
         cell_size = sim.cell_size
         for layer in getattr(sim, "boundary_layers", ()):
@@ -1515,23 +1611,9 @@ class NativeDesignField(_NativePlanFieldsGuard):
                 if overlaps_low or overlaps_high:
                     raise ValueError(
                         "exact native design sampling does not support a design "
-                        "Block overlapping PML or absorber layers; tensor/averaging "
+                        "Block overlapping PML or absorber layers. Tensor/averaging "
                         "plans also require half a grid cell of clearance"
                     )
-        medium_1 = design.material_grid.medium1
-        medium_2 = design.material_grid.medium2
-        expected_material_factor = float(medium_2.epsilon_diag.x) - float(
-            medium_1.epsilon_diag.x
-        )
-        if not material_jacobian and not np.isclose(
-            float(design.material_factor),
-            expected_material_factor,
-            rtol=1e-12,
-            atol=1e-12,
-        ):
-            raise ValueError(
-                "DesignGrid material_factor must match its MaterialGrid media contrast"
-            )
         geps = getattr(sim, "geps", None)
         if geps is None:
             raise RuntimeError(
@@ -1612,7 +1694,7 @@ class NativeDesignField(_NativePlanFieldsGuard):
 
         Args:
             destination: Writable one-dimensional array with `local_size`
-                entries. Real Meep fields may use a real destination; complex
+                entries. Real Meep fields may use a real destination. Complex
                 fields require a complex destination.
         """
         destination = np.asarray(destination)
@@ -1715,7 +1797,7 @@ class NativeDesignField(_NativePlanFieldsGuard):
                 complex128 accumulator for complex fields.
 
         Returns:
-            `False` while the first adjoint row is cached; `True` after a
+            `False` while the first adjoint row is cached and `True` after a
             midpoint contribution is accumulated.
         """
         forward_array = np.asarray(forward_values)
@@ -1758,7 +1840,7 @@ class NativeDesignField(_NativePlanFieldsGuard):
         ):
             raise ValueError(
                 "native design accumulator must be a writable C-contiguous "
-                f"{np.dtype(dtype).name} array with the DesignGrid shape"
+                f"{np.dtype(dtype).name} array with the design shape"
             )
         return array.reshape(-1)
 
@@ -1818,12 +1900,20 @@ class FastGradientGrid:
         self.needs_reduce = True
 
     def configure_fixed_indices(self, indices: NDArray[np.int64]) -> None:
-        """Configure the immutable index order used by repeated accumulation."""
+        """Configure the immutable index order used by repeated accumulation.
+
+        Args:
+            indices: Flat gradient-grid indices in the order used for accumulation.
+        """
         self._fixed_indices = np.asarray(indices, dtype=np.int64).reshape(-1)
         self.field.configure_accumulation_indices(self._fixed_indices)
 
     def accumulate_fixed(self, values: NDArray[np.complex128]) -> None:
-        """Accumulate one row using indices configured by `configure_fixed_indices`."""
+        """Accumulate one row using indices configured by `configure_fixed_indices`.
+
+        Args:
+            values: Forward samples in the configured index order.
+        """
         if self._fixed_indices is None:
             raise RuntimeError("fixed accumulation indices are not configured")
         values = np.asarray(values, dtype=np.complex128).reshape(-1)
@@ -1842,6 +1932,10 @@ class FastGradientGrid:
         The first call caches the current adjoint field and returns `False`.
         Each later call accumulates `values * (current - previous) / dt` and
         returns `True`.
+
+        Args:
+            values: Forward samples in the configured index order.
+            dt: Positive time interval between consecutive adjoint field samples.
         """
         if self._fixed_indices is None:
             raise RuntimeError("fixed accumulation indices are not configured")

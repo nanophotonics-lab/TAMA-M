@@ -20,6 +20,7 @@
 #include <complex>
 #include <cstddef>
 #include <cstdint>
+#include <exception>
 #include <climits>
 #include <map>
 #include <memory>
@@ -474,7 +475,7 @@ struct NativeDesignBuildRecord {
 };
 
 static_assert(sizeof(NativeDesignEntry) <= 24,
-              "native design entry metadata unexpectedly grew");
+              "NativeDesignEntry must stay within 24 bytes");
 
 struct NativeDesignPlan {
     meep::fields *fields;
@@ -818,7 +819,7 @@ static bool synchronize_native_adjoint_exception(bool local_exception) {
         PyErr_Restore(exception_type, exception_value, exception_traceback);
     } else if (PyErr_CheckSignals() >= 0) {
         PyErr_SetString(PyExc_KeyboardInterrupt,
-                        "native adjoint run was interrupted on another MPI rank");
+                        "native run was interrupted on another MPI rank");
     }
     return true;
 }
@@ -1057,7 +1058,7 @@ static size_t native_material_support(meep_geom::geom_epsilon *geps,
             size[d] > 0.0 ? 0.5 + (xyz[d] - center[d]) / size[d] : 0.5;
         if (coordinate < -1e-10 || coordinate > 1.0 + 1e-10) {
             throw std::runtime_error(
-                "DesignGrid center/size does not match its MaterialGrid block");
+                "design region center/size does not match its MaterialGrid block");
         }
         double unused_weight = 0.0;
         material_axis_stencil(std::max(0.0, std::min(1.0, coordinate)), shape[d],
@@ -1146,14 +1147,14 @@ static void native_material_row_derivatives(
         !tama_material_tensor::anisotropic(material->medium_2) &&
         std::isfinite(material->beta) && material->eta == 0.5;
     const auto check_normal_branch = [&]() {
-        if (!smooth_isotropic_ez_row && averaged_branch &&
-            projected_density > 0.0 && projected_density < 1.0 &&
+        if (!smooth_isotropic_ez_row && averaged_branch && projected_density > 0.0 &&
+            projected_density < 1.0 &&
             ((normal_magnitude < 1e-8) !=
              (meep::abs(meep_geom::matgrid_grad(point, tree, object_index, material)) <
               1e-8))) {
             throw std::runtime_error(
                 "averaged MaterialGrid derivative stencil crosses a zero-normal branch with an undefined interface normal "
-                "at mixed density; no reliable linear gradient exists for this stencil");
+                "at mixed density. No reliable linear gradient exists for this stencil");
         }
     };
     const bool custom_tensor_average =
@@ -1258,7 +1259,7 @@ static void build_native_material_jacobian_plan(NativeDesignPlan *plan,
                 (at_axis && !(plan->fields->m == 0 && plan->component == meep::Ez))) {
                 continue;
             }
-            // Diagonal coefficients live at the Yee point; off-diagonals live
+            // Diagonal coefficients live at the Yee point. Off-diagonals live
             // at the two shared vertices in Meep's electric OFFDIAG stencil.
             for (int node = -1; node < 2; ++node) {
                 // Meep applies only the diagonal constitutive update at r=0.
@@ -1300,12 +1301,11 @@ static void build_native_material_jacobian_plan(NativeDesignPlan *plan,
                         continue;
                     }
                     NativeDesignForwardSample sample;
-                    sample.component = meep::direction_component(
-                        meep::Dx, directions[b]);
+                    sample.component =
+                        meep::direction_component(meep::Dx, directions[b]);
                     sample.first_index = idx + (node == 1 ? stride_a : 0);
                     sample.second_index =
-                        sample.first_index -
-                        chunk->gv.stride(directions[b]);
+                        sample.first_index - chunk->gv.stride(directions[b]);
                     sample.sum_pair = node != -1;
                     if (!chunk->f[sample.component][0]) {
                         throw std::runtime_error(
@@ -1889,6 +1889,7 @@ static PyObject *configure_native_material_operator(PyObject *, PyObject *args) 
         reinterpret_cast<meep::structure *>(static_cast<uintptr_t>(structure_addr));
     auto *geps =
         reinterpret_cast<meep_geom::geom_epsilon *>(static_cast<uintptr_t>(geps_addr));
+    bool has_custom_average = false;
     if (eps_averaging) {
         for (int i = 0; i < geps->geometry.num_items; ++i) {
             auto *grid =
@@ -1903,6 +1904,7 @@ static PyObject *configure_native_material_operator(PyObject *, PyObject *args) 
                   !zero_cvector3(grid->medium_2.epsilon_offdiag))) {
                 continue;
             }
+            has_custom_average = true;
             if (!real_spd_nondispersive_electric_medium(grid->medium_1) ||
                 !real_spd_nondispersive_electric_medium(grid->medium_2) ||
                 grid->medium_1.mu_diag.x != grid->medium_2.mu_diag.x ||
@@ -1912,14 +1914,64 @@ static PyObject *configure_native_material_operator(PyObject *, PyObject *args) 
                 grid->material_grid_kinds != meep_geom::material_data::U_DEFAULT) {
                 PyErr_SetString(
                     PyExc_ValueError,
-                    "averaged tensor MaterialGrid requires real SPD nondispersive lossless endpoints, "
-                    "fixed positive permeability, damping=0, and a non-overlapping grid");
+                    "averaged MaterialGrid in a 3D simulation or with anisotropic endpoints requires "
+                    "real SPD nondispersive lossless endpoints, fixed positive permeability, damping=0, "
+                    "and grid_type='U_DEFAULT'");
                 return nullptr;
             }
         }
     }
     tama_material_tensor::TensorMaterial material(geps);
-    structure->set_epsilon(material, eps_averaging != 0, tol, maxeval);
+    if (!has_custom_average) {
+        structure->set_epsilon(material, eps_averaging != 0, tol, maxeval);
+        Py_RETURN_NONE;
+    }
+    // Compute the new electric rows before changing any live chunk. Meep's
+    // set_epsilon ends in a barrier that a failing rank would never reach.
+    std::vector<std::unique_ptr<meep::structure_chunk>> updates;
+    std::exception_ptr error;
+    try {
+        updates.resize(structure->num_chunks);
+        for (int i = 0; i < structure->num_chunks; ++i) {
+            auto *chunk = structure->chunks[i];
+            // Remote chunks have no local coefficient arrays to detach.
+            if (!chunk->is_mine())
+                continue;
+            auto &update = updates[i];
+            if (chunk->refcount > 1 && !structure->shared_chunks)
+                update = std::make_unique<meep::structure_chunk>(chunk);
+            else
+                update = std::make_unique<meep::structure_chunk>(
+                    chunk->gv, chunk->v, chunk->Courant, chunk->n_proc());
+            FOR_ELECTRIC_COMPONENTS(c) {
+                update->set_chi1inv(c, material, eps_averaging != 0, tol, maxeval);
+            }
+        }
+    } catch (...) {
+        geps->unset_volume();
+        error = std::current_exception();
+    }
+    if (meep::max_to_all(error ? 1 : 0)) {
+        if (error)
+            std::rethrow_exception(error);
+        throw std::runtime_error(
+            "subpixel material initialization failed on another MPI rank");
+    }
+    for (int i = 0; i < structure->num_chunks; ++i) {
+        auto *chunk = structure->chunks[i];
+        if (!updates[i])
+            continue;
+        if (chunk->refcount > 1 && !structure->shared_chunks) {
+            --chunk->refcount;
+            structure->chunks[i] = updates[i].release();
+        } else {
+            FOR_ELECTRIC_COMPONENTS(c) FOR_DIRECTIONS(d) {
+                std::swap(chunk->chi1inv[c][d], updates[i]->chi1inv[c][d]);
+                std::swap(chunk->trivial_chi1inv[c][d],
+                          updates[i]->trivial_chi1inv[c][d]);
+            }
+        }
+    }
     Py_RETURN_NONE;
 }
 
@@ -1961,9 +2013,9 @@ static PyObject *create_native_design_plan(PyObject *, PyObject *args) {
     const bool is_3d = fields->gv.dim == meep::D3;
     const bool is_cylindrical = fields->gv.dim == meep::Dcyl;
     if (material_jacobian &&
-        (!std::isfinite(subpixel_tol) || subpixel_tol <= 0.0 ||
-         subpixel_maxeval <= 0 || !std::isfinite(material_derivative_step) ||
-         material_derivative_step <= 0.0 || material_derivative_step > 0.25)) {
+        (!std::isfinite(subpixel_tol) || subpixel_tol <= 0.0 || subpixel_maxeval <= 0 ||
+         !std::isfinite(material_derivative_step) || material_derivative_step <= 0.0 ||
+         material_derivative_step > 0.25)) {
         PyErr_SetString(
             PyExc_ValueError,
             "material Jacobian plans require valid subpixel/derivative controls");
@@ -2053,7 +2105,7 @@ static PyObject *create_native_design_plan(PyObject *, PyObject *args) {
                              static_cast<int>(target_material->grid_size.z) == nz;
     if (!grid_size_matches) {
         PyErr_SetString(PyExc_ValueError,
-                        "DesignGrid shape must match the MaterialGrid grid_size");
+                        "design region shape must match the MaterialGrid grid_size");
         return nullptr;
     }
     if ((!material_jacobian &&
@@ -2063,8 +2115,8 @@ static PyObject *create_native_design_plan(PyObject *, PyObject *args) {
         PyErr_SetString(
             PyExc_ValueError,
             material_jacobian
-                ? "native material Jacobian plans require a non-overlapping grid with damping=0"
-                : "native design plans require a non-overlapping grid with do_averaging=False, beta=0, and damping=0");
+                ? "native material Jacobian plans require grid_type='U_DEFAULT' and damping=0"
+                : "native design plans require grid_type='U_DEFAULT', do_averaging=False, beta=0, and damping=0");
         return nullptr;
     }
     if (material_jacobian &&
@@ -2170,7 +2222,7 @@ static PyObject *create_native_design_plan(PyObject *, PyObject *args) {
                         ry < -coordinate_tolerance || ry > 1.0 + coordinate_tolerance ||
                         rz < -coordinate_tolerance || rz > 1.0 + coordinate_tolerance) {
                         throw std::runtime_error(
-                            "DesignGrid center/size does not match its MaterialGrid block");
+                            "design region center/size does not match its MaterialGrid block");
                     }
                     rx = std::max(0.0, std::min(1.0, rx));
                     ry = std::max(0.0, std::min(1.0, ry));
@@ -2194,7 +2246,8 @@ static PyObject *create_native_design_plan(PyObject *, PyObject *args) {
                     record.entry.field_index = idx;
                     // The m=0 Ez axis cell has finite volume and an independent update.
                     record.entry.integration_weight =
-                        is_cylindrical && std::abs(location.r()) <= coordinate_tolerance &&
+                        is_cylindrical &&
+                                std::abs(location.r()) <= coordinate_tolerance &&
                                 !(fields->m == 0 && component == meep::Ez)
                             ? 0.0
                             : mirror_weight *
@@ -3289,8 +3342,8 @@ struct NativeCylindricalAdjointCorrection {
 };
 
 static bool native_constitutive_point_has_pml(const meep::fields_chunk *chunk,
-                                            meep::component component,
-                                            std::ptrdiff_t index) {
+                                              meep::component component,
+                                              std::ptrdiff_t index) {
     const meep::ivec location = chunk->gv.iloc(component, index);
     for (const auto direction : {meep::R, meep::Z}) {
         if (chunk->s->sigsize[direction] <= 1) {
@@ -3298,8 +3351,7 @@ static bool native_constitutive_point_has_pml(const meep::fields_chunk *chunk,
         }
         const int k = location.in_direction(direction) -
                       chunk->gv.little_corner().in_direction(direction);
-        if (chunk->s->sig[direction][k] != 0.0 ||
-            chunk->s->kap[direction][k] != 1.0) {
+        if (chunk->s->sig[direction][k] != 0.0 || chunk->s->kap[direction][k] != 1.0) {
             return true;
         }
     }
@@ -3311,7 +3363,8 @@ build_native_cylindrical_adjoint_corrections(meep::fields *fields) {
     std::vector<NativeCylindricalAdjointCorrection> corrections;
     const std::array<meep::direction, 3> directions = {meep::R, meep::P, meep::Z};
     bool integrated_sources = false;
-    for (const meep::src_time *source = fields->sources; source; source = source->next) {
+    for (const meep::src_time *source = fields->sources; source;
+         source = source->next) {
         integrated_sources = integrated_sources || source->is_integrated;
     }
     for (int chunk_idx = 0; chunk_idx < fields->num_chunks; ++chunk_idx) {
@@ -3342,7 +3395,10 @@ build_native_cylindrical_adjoint_corrections(meep::fields *fields) {
                     }
                     const std::ptrdiff_t stride_b = chunk->gv.stride(b);
                     NativeCylindricalAdjointCorrection correction{
-                        chunk_idx, ea, db, idx,
+                        chunk_idx,
+                        ea,
+                        db,
+                        idx,
                         {idx, idx - stride_b, idx + stride_a,
                          idx + stride_a - stride_b},
                         {0.0, 0.0, 0.0, 0.0}};
@@ -3352,11 +3408,13 @@ build_native_cylindrical_adjoint_corrections(meep::fields *fields) {
                         const std::ptrdiff_t coefficient_index =
                             idx + (k >= 2 ? stride_a : 0);
                         if (coefficient_index < 0 ||
-                            static_cast<size_t>(coefficient_index) >= chunk->gv.ntot()) {
+                            static_cast<size_t>(coefficient_index) >=
+                                chunk->gv.ntot()) {
                             throw std::runtime_error(
                                 "cylindrical adjoint constitutive stencil exceeds its field halo");
                         }
-                        if ((!forward || output_axis || forward[coefficient_index] == 0.0) &&
+                        if ((!forward || output_axis ||
+                             forward[coefficient_index] == 0.0) &&
                             (!transpose || transpose[coefficient_index] == 0.0)) {
                             continue;
                         }
@@ -3377,8 +3435,9 @@ build_native_cylindrical_adjoint_corrections(meep::fields *fields) {
                             chunk->gv.dV(chunk->gv.iloc(eb, input_index)).full_volume();
                         // The radial Yee volumes differ across off-diagonal pairs.
                         correction.coefficients[k] =
-                            0.25 * (transpose_coefficient * input_volume / output_volume -
-                                    forward_coefficient);
+                            0.25 *
+                            (transpose_coefficient * input_volume / output_volume -
+                             forward_coefficient);
                         if (correction.coefficients[k] == 0.0) {
                             continue;
                         }
@@ -3386,14 +3445,17 @@ build_native_cylindrical_adjoint_corrections(meep::fields *fields) {
                         if (native_constitutive_point_has_pml(chunk, ea, idx) ||
                             native_constitutive_point_has_pml(chunk, eb, input_index)) {
                             throw std::runtime_error(
-                                "cylindrical off-diagonal adjoint correction does not support material overlapping PML");
+                                "cylindrical off-diagonal adjoint correction does not support materials that overlap the PML");
                         }
                     }
                     if (!nonzero) {
                         continue;
                     }
-                    if (chunk->pol[meep::E_stuff] || chunk->f_minus_p[da][0] ||
-                        chunk->f_minus_p[db][0]) {
+                    // After a restart, Meep frees integrated forward-source D-P
+                    // scratch on its first E update. Row zero uses the zeroed D field.
+                    if (chunk->pol[meep::E_stuff] ||
+                        (fields->t != 0 &&
+                         (chunk->f_minus_p[da][0] || chunk->f_minus_p[db][0]))) {
                         throw std::runtime_error(
                             "cylindrical off-diagonal adjoint correction requires displacement fields without polarization subtraction");
                     }
@@ -3425,12 +3487,16 @@ static void apply_native_cylindrical_adjoint_corrections(
             double delta = 0.0;
             for (size_t k = 0; k < 4; ++k) {
                 if (correction.coefficients[k] != 0.0) {
-                    delta += correction.coefficients[k] * input[correction.input_indices[k]];
+                    delta +=
+                        correction.coefficients[k] * input[correction.input_indices[k]];
                 }
             }
-            chunk->f[correction.output_component][part][correction.output_index] += delta;
+            chunk->f[correction.output_component][part][correction.output_index] +=
+                delta;
             if (chunk->f_w[correction.output_component][part]) {
-                chunk->f_w[correction.output_component][part][correction.output_index] += delta;
+                chunk
+                    ->f_w[correction.output_component][part][correction.output_index] +=
+                    delta;
             }
         }
     }
@@ -4057,12 +4123,14 @@ static PyObject *run_native_design_adjoint_segment(PyObject *, PyObject *args) {
     std::vector<NativeCylindricalAdjointCorrection> cylindrical_corrections;
     bool correct_cylindrical_material =
         fields->gv.dim == meep::Dcyl &&
-        std::any_of(native_plans.begin(), native_plans.end(),
-                    [](const NativeDesignPlan *plan) { return plan->material_jacobian; });
+        std::any_of(
+            native_plans.begin(), native_plans.end(),
+            [](const NativeDesignPlan *plan) { return plan->material_jacobian; });
     if (correct_cylindrical_material) {
         const auto correction_setup_start = std::chrono::steady_clock::now();
         try {
-            cylindrical_corrections = build_native_cylindrical_adjoint_corrections(fields);
+            cylindrical_corrections =
+                build_native_cylindrical_adjoint_corrections(fields);
         } catch (const std::bad_alloc &) {
             PyErr_NoMemory();
         } catch (const std::exception &exc) {
@@ -4070,16 +4138,19 @@ static PyObject *run_native_design_adjoint_segment(PyObject *, PyObject *args) {
         }
         if (meep::or_to_all(PyErr_Occurred() != nullptr)) {
             if (!PyErr_Occurred()) {
-                PyErr_SetString(PyExc_RuntimeError,
-                                "cylindrical adjoint material correction failed on another MPI rank");
+                PyErr_SetString(
+                    PyExc_RuntimeError,
+                    "cylindrical adjoint material correction failed on another MPI rank");
             }
             cleanup();
             return nullptr;
         }
-        correct_cylindrical_material = meep::or_to_all(!cylindrical_corrections.empty());
-        extra_work_seconds += std::chrono::duration<double>(
-                                  std::chrono::steady_clock::now() - correction_setup_start)
-                                  .count();
+        correct_cylindrical_material =
+            meep::or_to_all(!cylindrical_corrections.empty());
+        extra_work_seconds +=
+            std::chrono::duration<double>(std::chrono::steady_clock::now() -
+                                          correction_setup_start)
+                .count();
     }
     try {
         for (long long sample_index = 0; sample_index < sample_count; ++sample_index) {
@@ -4094,7 +4165,8 @@ static PyObject *run_native_design_adjoint_segment(PyObject *, PyObject *args) {
             }
             const auto work_start = std::chrono::steady_clock::now();
             if (correct_cylindrical_material) {
-                apply_native_cylindrical_adjoint_corrections(fields, cylindrical_corrections);
+                apply_native_cylindrical_adjoint_corrections(fields,
+                                                             cylindrical_corrections);
             }
             const long long fine_index = start_fine_index - sample_index;
             const long long coarse_index = fine_index / sampling_interval;
@@ -4325,8 +4397,8 @@ static PyObject *component_point_plan_indexed_stencil(PyObject *, PyObject *args
                             auto &values = indexed_entries[key];
                             if (values.empty())
                                 values.resize(1, 0.0);
-                            // Meep evolves the redundant negative half-cell too;
-                            // its source must have the same reflected value.
+                            // Meep evolves the redundant negative half-cell too.
+                            // Its source must have the same reflected value.
                             values[0] += amplitude * plan->fields->S.phase_shift(
                                                          entry.component, n);
                         }
@@ -6311,7 +6383,7 @@ static void tabulated_cubic_dealloc(PyObject *self_obj) {
 static PyObject *tabulated_cubic_new(PyTypeObject *, PyObject *, PyObject *) {
     PyErr_SetString(
         PyExc_TypeError,
-        "TabulatedCubic cannot be instantiated directly; use create_tabulated_cubic");
+        "TabulatedCubic cannot be instantiated directly. Use create_tabulated_cubic");
     return nullptr;
 }
 
@@ -6352,6 +6424,10 @@ static PyObject *tabulated_cubic_call(PyObject *self_obj, PyObject *args,
 }
 
 static PyType_Slot tabulated_cubic_slots[] = {
+    {Py_tp_doc,
+     const_cast<char *>(
+         "Native complex piecewise-cubic callable created by its factory.\n\n"
+         "Call the source at the specified time.\n\nArgs:\n    time: Evaluation time in Meep units.")},
     {Py_tp_dealloc, reinterpret_cast<void *>(tabulated_cubic_dealloc)},
     {Py_tp_new, reinterpret_cast<void *>(tabulated_cubic_new)},
     {Py_tp_call, reinterpret_cast<void *>(tabulated_cubic_call)},
@@ -6437,7 +6513,7 @@ static void tabulated_real_cubic_dealloc(PyObject *self_obj) {
 
 static PyObject *tabulated_real_cubic_new(PyTypeObject *, PyObject *, PyObject *) {
     PyErr_SetString(PyExc_TypeError,
-                    "TabulatedRealCubic cannot be instantiated directly; use "
+                    "TabulatedRealCubic cannot be instantiated directly. Use "
                     "create_tabulated_real_cubic_bank");
     return nullptr;
 }
@@ -6486,6 +6562,10 @@ static PyObject *tabulated_real_cubic_call(PyObject *self_obj, PyObject *args,
 }
 
 static PyType_Slot tabulated_real_cubic_slots[] = {
+    {Py_tp_doc,
+     const_cast<char *>(
+         "Native real piecewise-cubic callable created by its bank factory.\n\n"
+         "Call the source at the specified time.\n\nArgs:\n    time: Evaluation time in Meep units.")},
     {Py_tp_dealloc, reinterpret_cast<void *>(tabulated_real_cubic_dealloc)},
     {Py_tp_new, reinterpret_cast<void *>(tabulated_real_cubic_new)},
     {Py_tp_call, reinterpret_cast<void *>(tabulated_real_cubic_call)},
@@ -6590,7 +6670,7 @@ static void tabulated_bspline_dealloc(PyObject *self_obj) {
 
 static PyObject *tabulated_bspline_new(PyTypeObject *, PyObject *, PyObject *) {
     PyErr_SetString(PyExc_TypeError,
-                    "TabulatedBSpline cannot be instantiated directly; use "
+                    "TabulatedBSpline cannot be instantiated directly. Use "
                     "create_tabulated_bspline_bank");
     return nullptr;
 }
@@ -6660,6 +6740,10 @@ static PyObject *tabulated_bspline_call(PyObject *self_obj, PyObject *args,
 }
 
 static PyType_Slot tabulated_bspline_slots[] = {
+    {Py_tp_doc,
+     const_cast<char *>(
+         "Native complex cubic B-spline callable created by its bank factory.\n\n"
+         "Call the source at the specified time.\n\nArgs:\n    time: Evaluation time in Meep units.")},
     {Py_tp_dealloc, reinterpret_cast<void *>(tabulated_bspline_dealloc)},
     {Py_tp_new, reinterpret_cast<void *>(tabulated_bspline_new)},
     {Py_tp_call, reinterpret_cast<void *>(tabulated_bspline_call)},
@@ -6695,7 +6779,7 @@ static void tabulated_real_bspline_dealloc(PyObject *self_obj) {
 
 static PyObject *tabulated_real_bspline_new(PyTypeObject *, PyObject *, PyObject *) {
     PyErr_SetString(PyExc_TypeError,
-                    "TabulatedRealBSpline cannot be instantiated directly; use "
+                    "TabulatedRealBSpline cannot be instantiated directly. Use "
                     "create_tabulated_real_bspline_bank");
     return nullptr;
 }
@@ -6728,6 +6812,10 @@ static PyObject *tabulated_real_bspline_call(PyObject *self_obj, PyObject *args,
 }
 
 static PyType_Slot tabulated_real_bspline_slots[] = {
+    {Py_tp_doc,
+     const_cast<char *>(
+         "Native real cubic B-spline callable created by its bank factory.\n\n"
+         "Call the source at the specified time.\n\nArgs:\n    time: Evaluation time in Meep units.")},
     {Py_tp_dealloc, reinterpret_cast<void *>(tabulated_real_bspline_dealloc)},
     {Py_tp_new, reinterpret_cast<void *>(tabulated_real_bspline_new)},
     {Py_tp_call, reinterpret_cast<void *>(tabulated_real_bspline_call)},
@@ -6925,31 +7013,31 @@ static PyMethodDef TamaNativeSamplerMethods[] = {
         "_native_design_flat_index_for_testing",
         native_method_boundary<native_design_flat_index_for_testing>,
         METH_VARARGS,
-        "Compute one checked native design-grid flat index for unit tests.",
+        "Compute one checked native design-grid flat index.",
     },
     {
         "_complex_mpi_double_count_for_testing",
         native_method_boundary<complex_mpi_double_count_for_testing>,
         METH_VARARGS,
-        "Validate a complex-to-MPI_DOUBLE element count for unit tests.",
+        "Validate a complex-to-MPI_DOUBLE element count.",
     },
     {
         "_reduce_grid_sum_inplace_for_testing",
         native_method_boundary<reduce_grid_sum_inplace_for_testing>,
         METH_VARARGS,
-        "Run the in-place reducer with a bounded MPI count for unit tests.",
+        "Run the in-place reducer with a bounded MPI count.",
     },
     {
         "_raise_bad_alloc_for_testing",
         native_method_boundary<raise_bad_alloc_for_testing>,
         METH_NOARGS,
-        "Raise and translate a synthetic C++ allocation failure for unit tests.",
+        "Raise and translate a synthetic C++ allocation failure.",
     },
     {
         "_support_mask_summary_for_testing",
         native_method_boundary<support_mask_summary_for_testing>,
         METH_VARARGS,
-        "Build and inspect a synthetic support-rank mask for unit tests.",
+        "Build and inspect a synthetic support-rank mask.",
     },
     {
         "_synchronize_native_adjoint_exception_for_testing",
@@ -6967,312 +7055,384 @@ static PyMethodDef TamaNativeSamplerMethods[] = {
         "fold_near2far_sources",
         native_method_boundary<fold_near2far_sources>,
         METH_VARARGS,
-        "Fold the near-to-far transpose into canonical Mirror source nodes.",
+        "fold_near2far_sources($module, fields_addr, near2far_addr, "
+        "source_addresses, /)\n--\n\n"
+        "Return chunk-grouped sources for the exact near-to-far transpose.",
     },
     {
         "configure_native_material_operator",
         native_method_boundary<configure_native_material_operator>,
         METH_VARARGS,
-        "Install the averaged tensor dielectric operator before fields are constructed.",
+        "configure_native_material_operator($module, structure_addr, geps_addr, "
+        "eps_averaging, subpixel_tol, subpixel_maxeval, /)\n--\n\n"
+        "Initialize anisotropic or 3D scalar MaterialGrid averaging before field creation.",
     },
     {
         "create_native_design_plan",
         native_method_boundary<create_native_design_plan>,
         METH_VARARGS,
-        "Create a rank-local exact-Yee sampling and MaterialGrid-transpose plan.",
+        "create_native_design_plan($module, fields_addr, geps_addr, center_x, "
+        "center_y, center_z, size_x, size_y, size_z, nx, ny, nz, component, "
+        "material_jacobian=False, eps_averaging=False, subpixel_tol=0.0001, "
+        "subpixel_maxeval=100000, material_derivative_step=1e-05, /)\n--\n\n"
+        "Create a rank-local Yee/material-Jacobian plan.",
     },
     {
         "native_design_plan_local_size",
         native_method_boundary<native_design_plan_local_size>,
         METH_VARARGS,
-        "Return the number of rank-local native Yee points in a design plan.",
+        "native_design_plan_local_size($module, plan, /)\n--\n\n"
+        "Return the rank-local history width. Identical tensor samples share a column.",
     },
     {
         "native_design_plan_signature",
         native_method_boundary<native_design_plan_signature>,
         METH_VARARGS,
-        "Return deterministic rank-local integer Yee coordinates for a design plan.",
+        "native_design_plan_signature($module, plan, /)\n--\n\n"
+        "Return contribution coordinates and material stencil and history indices.",
     },
     {
         "sample_native_design_plan_into",
         native_method_boundary<sample_native_design_plan_into>,
         METH_VARARGS,
-        "Sample exact rank-local native Yee values into a complex vector.",
+        "sample_native_design_plan_into($module, plan, destination, /)\n--\n\n"
+        "Sample rank-local native Yee values into `destination`.",
     },
     {
         "sample_native_design_plan_real_into",
         native_method_boundary<sample_native_design_plan_real_into>,
         METH_VARARGS,
-        "Sample real rank-local native Yee values into a float64 vector.",
+        "sample_native_design_plan_real_into($module, plan, destination, /)\n--\n\n"
+        "Sample real rank-local native Yee values into a writable C array.",
     },
     {
         "accumulate_native_design_product_local_inplace",
         native_method_boundary<accumulate_native_design_product_local_inplace>,
         METH_VARARGS,
-        "Accumulate an exact-Yee product through the MaterialGrid transpose.",
+        "accumulate_native_design_product_local_inplace($module, plan, "
+        "forward_values, accumulator, /)\n--\n\n"
+        "Apply the native MaterialGrid transpose to one field-product row.",
     },
     {
         "accumulate_native_design_real_product_local_inplace",
         native_method_boundary<accumulate_native_design_real_product_local_inplace>,
         METH_VARARGS,
-        "Accumulate a real exact-Yee product into a float64 design gradient.",
+        "accumulate_native_design_real_product_local_inplace($module, plan, "
+        "forward_values, accumulator, /)\n--\n\n"
+        "Apply the native MaterialGrid transpose to one real field-product row.",
     },
     {
         "accumulate_native_design_midpoint_product_local_inplace",
         native_method_boundary<accumulate_native_design_midpoint_product_local_inplace>,
         METH_VARARGS,
-        "Accumulate with the midpoint of consecutive native adjoint fields.",
+        "accumulate_native_design_midpoint_product_local_inplace($module, plan, "
+        "forward_values, accumulator, /)\n--\n\n"
+        "Accumulate using the midpoint of consecutive adjoint samples.",
     },
     {
         "accumulate_native_design_real_midpoint_product_local_inplace",
         native_method_boundary<
             accumulate_native_design_real_midpoint_product_local_inplace>,
         METH_VARARGS,
-        "Accumulate real fields with the midpoint of consecutive adjoint samples.",
+        "accumulate_native_design_real_midpoint_product_local_inplace($module, "
+        "plan, forward_values, accumulator, /)\n--\n\n"
+        "Accumulate real fields using consecutive-adjoint-sample midpoints.",
     },
     {
         "native_forward_step_count",
         native_method_boundary<native_forward_step_count>,
         METH_VARARGS,
-        "Return Meep's rounded-time step count for a forward run duration.",
+        "native_forward_step_count($module, fields_addr, run_until, /)\n--\n\n"
+        "Return the number of Meep steps for a rounded-time run duration.",
     },
     {
         "run_native_forward_segment",
         native_method_boundary<run_native_forward_segment>,
         METH_VARARGS,
-        "Sample monitor and design histories while advancing Meep fields "
-        "without a per-step Python control loop.",
+        "run_native_forward_segment($module, monitor_plans, monitor_histories, "
+        "design_plans, design_histories, sampling_interval, fine_step_count, "
+        "start_fine_index, sample_count, monitor_times, fields_addr=0, /)\n--\n\n"
+        "Sample rank-local histories and advance one native forward segment.",
     },
     {
         "run_native_design_adjoint_segment",
         native_method_boundary<run_native_design_adjoint_segment>,
         METH_VARARGS,
-        "Reconstruct forward derivatives, accumulate native design products, "
-        "and advance Meep fields without a per-step Python control loop.",
+        "run_native_design_adjoint_segment($module, plans, histories, "
+        "reconstruction_weights, accumulator, sampling_interval, "
+        "reconstruction_first_offset, fine_step_count, start_fine_index, "
+        "sample_count, dt, midpoint, gradient_offsets=None, /)\n--\n\n"
+        "Run one native adjoint segment and return non-FDTD work seconds.",
     },
     {
         "create_component_grid_plan",
         native_method_boundary<create_component_grid_plan>,
         METH_VARARGS,
-        "Precompute rank-local interpolation support for a Meep field component over xs x ys.",
+        "create_component_grid_plan($module, fields_addr, coords_x, coords_y, "
+        "component=4, /)\n--\n\n"
+        "Precompute native sampling metadata for one field component grid. The default component is mp.Ez.",
     },
     {
         "create_component_point_plan",
         native_method_boundary<create_component_point_plan>,
         METH_VARARGS,
-        "Precompute rank-local interpolation support for paired monitor coordinates.",
+        "create_component_point_plan($module, /, *args)\n--\n\n"
+        "Create a sampling plan for paired points.\n"
+        "\n"
+        "2D or cylindrical: (fields_addr, coords_x, coords_y, component=mp.Ez, /)\n"
+        "Cartesian 3D: (fields_addr, coords_x, coords_y, coords_z, component, /)",
     },
     {
         "sample_component_point_plan_allreduced",
         native_method_boundary<sample_component_point_plan_allreduced>,
         METH_VARARGS,
-        "Sample paired monitor coordinates with one packed MPI all-rank sum.",
+        "sample_component_point_plan_allreduced($module, plan, /)\n--\n\n"
+        "Sample all paired monitor coordinates with one packed MPI reduction.",
     },
     {
         "component_point_plan_indexed_stencil",
         native_method_boundary<component_point_plan_indexed_stencil>,
         METH_VARARGS,
-        "Return rank-local point-monitor transpose indices and amplitudes.",
+        "component_point_plan_indexed_stencil($module, plan, /)\n--\n\n"
+        "Return local Cartesian/cylindrical transpose stencil metadata.",
     },
     {
         "configure_component_point_plan_history",
         native_method_boundary<configure_component_point_plan_history>,
         METH_VARARGS,
-        "Restrict point-monitor history sampling to configured point indices.",
+        "configure_component_point_plan_history($module, plan, indices, /)\n--\n\n"
+        "Restrict local/native-forward history columns to selected points.",
     },
     {
         "populate_sourcedata",
         native_method_boundary<populate_sourcedata>,
         METH_VARARGS,
-        "Populate one Meep sourcedata object with an exact local field index.",
+        "populate_sourcedata($module, sourcedata_addr, component, chunk_index, "
+        "local_index, /)\n--\n\n"
+        "Populate one Meep sourcedata object with an exact rank-local field index.",
     },
     {
         "merge_sourcedata",
         native_method_boundary<merge_sourcedata>,
         METH_VARARGS,
+        "merge_sourcedata($module, destination_addr, source_addresses, /)\n--\n\n"
         "Merge singleton sourcedata indices sharing one component and chunk.",
     },
     {
         "sample_component_point_plan_local_into",
         native_method_boundary<sample_component_point_plan_local_into>,
         METH_VARARGS,
-        "Sample rank-local paired monitor contributions into a caller-provided array.",
+        "sample_component_point_plan_local_into($module, plan, destination, /)\n--\n\n"
+        "Sample rank-local paired monitor contributions into `destination`.",
     },
     {
         "sample_component_point_plan_local_real_into",
         native_method_boundary<sample_component_point_plan_local_real_into>,
         METH_VARARGS,
-        "Sample real rank-local monitor contributions into a float64 array.",
+        "sample_component_point_plan_local_real_into($module, plan, destination, /)\n--\n\n"
+        "Sample real local monitor contributions into a writable C array.",
     },
     {
         "create_eigenmode_overlap_plan",
         native_method_boundary<create_eigenmode_overlap_plan>,
         METH_VARARGS,
-        "Bind component point plans and fixed weights for a two-channel eigenmode overlap.",
+        "create_eigenmode_overlap_plan($module, component_plans, weights, "
+        "output_channels, /)\n--\n\n"
+        "Bind component point plans to fixed electric/magnetic weights.",
     },
     {
         "sample_eigenmode_overlap_plan_local_into",
         native_method_boundary<sample_eigenmode_overlap_plan_local_into>,
         METH_VARARGS,
-        "Accumulate rank-local electric and magnetic eigenmode overlaps into a complex array.",
+        "sample_eigenmode_overlap_plan_local_into($module, plan, destination, /)\n--\n\n"
+        "Write rank-local electric and magnetic overlap contributions.",
     },
     {
         "sample_component_grid_plan_allreduced",
         native_method_boundary<sample_component_grid_plan_allreduced>,
         METH_VARARGS,
-        "Sample a Meep field component using a precomputed rank-local plan and one MPI all-rank sum.",
+        "sample_component_grid_plan_allreduced($module, plan, /)\n--\n\n"
+        "Sample a component grid using a precomputed native plan.",
     },
     {
         "component_grid_plan_local_complete_mask",
         native_method_boundary<component_grid_plan_local_complete_mask>,
         METH_VARARGS,
-        "Return a boolean mask for sample points whose interpolation support is fully local to this rank.",
+        "component_grid_plan_local_complete_mask($module, plan, /)\n--\n\n"
+        "Return points whose interpolation support is fully local to this rank.",
     },
     {
         "component_grid_plan_local_boundary_mask",
         native_method_boundary<component_grid_plan_local_boundary_mask>,
         METH_VARARGS,
-        "Return a boolean mask for boundary sample points whose interpolation support includes this rank.",
+        "component_grid_plan_local_boundary_mask($module, plan, /)\n--\n\n"
+        "Return boundary points whose interpolation support includes this rank.",
     },
     {
         "configure_component_grid_plan_history",
         native_method_boundary<configure_component_grid_plan_history>,
         METH_VARARGS,
-        "Cache fixed local and boundary history indices and communication buffers in a sample plan.",
+        "configure_component_grid_plan_history($module, plan, local_indices, "
+        "boundary_indices, /)\n--\n\n"
+        "Cache fixed history indices and boundary communication groups.",
     },
     {
         "sample_component_grid_plan_history_into",
         native_method_boundary<sample_component_grid_plan_history_into>,
         METH_VARARGS,
-        "Sample a configured history row directly into a caller-provided complex array.",
+        "sample_component_grid_plan_history_into($module, plan, destination, /)\n--\n\n"
+        "Sample a configured history row directly into `destination`.",
     },
     {
         "configure_component_grid_plan_accumulation",
         native_method_boundary<configure_component_grid_plan_accumulation>,
         METH_VARARGS,
-        "Cache fixed flat indices for repeated plan-based gradient accumulation.",
+        "configure_component_grid_plan_accumulation($module, plan, indices, /)\n--\n\n"
+        "Cache fixed indices used by repeated gradient accumulation.",
     },
     {
         "sample_component_grid_plan_points_local",
         native_method_boundary<sample_component_grid_plan_points_local>,
         METH_VARARGS,
-        "Sample selected flat point indices from the rank-local part of a precomputed plan.",
+        "sample_component_grid_plan_points_local($module, plan, indices, /)\n--\n\n"
+        "Sample selected flat point indices from rank-local plan entries.",
     },
     {
         "sample_component_grid_plan_points_allreduced",
         native_method_boundary<sample_component_grid_plan_points_allreduced>,
         METH_VARARGS,
-        "Sample selected flat point indices from a precomputed plan and MPI-sum them across ranks.",
+        "sample_component_grid_plan_points_allreduced($module, plan, indices, /)\n--\n\n"
+        "Sample selected flat point indices and MPI-sum rank contributions.",
     },
     {
         "sample_component_grid_plan_points_support_reduced",
         native_method_boundary<sample_component_grid_plan_points_support_reduced>,
         METH_VARARGS,
-        "Sample selected flat boundary point indices and reduce only across their support ranks.",
+        "sample_component_grid_plan_points_support_reduced($module, plan, indices, "
+        "/)\n--\n\n"
+        "Sample selected boundary indices and reduce only support ranks.",
     },
     {
         "sample_component_grid",
         native_method_boundary<sample_component_grid>,
         METH_VARARGS,
-        "Sample a Meep field component over xs x ys using meep::fields::get_field.",
+        "sample_component_grid($module, fields_addr, coords_x, coords_y, "
+        "component=4, /)\n--\n\n"
+        "Sample a Meep field component on a 2D coordinate grid. The default component is mp.Ez.",
     },
     {
         "sample_component_grid_allreduced",
         native_method_boundary<sample_component_grid_allreduced>,
         METH_VARARGS,
-        "Sample a Meep field component using rank-local chunks and one MPI all-rank sum.",
+        "sample_component_grid_allreduced($module, fields_addr, coords_x, coords_y, "
+        "component=4, /)\n--\n\n"
+        "Sample a component grid and MPI-all-reduce rank-local contributions. The default component is mp.Ez.",
     },
     {
         "accumulate_component_product_allreduced",
         native_method_boundary<accumulate_component_product_allreduced>,
         METH_VARARGS,
-        "Accumulate field-component times a complex grid using rank-local chunks and one MPI all-rank sum.",
+        "accumulate_component_product_allreduced($module, fields_addr, coords_x, "
+        "coords_y, component, multiplier, /)\n--\n\n"
+        "Return MPI-all-reduced `sampled_field * multiplier`.",
     },
     {
         "accumulate_component_product_local_inplace",
         native_method_boundary<accumulate_component_product_local_inplace>,
         METH_VARARGS,
-        "Accumulate field-component times a complex grid into a rank-local accumulator without MPI reduction.",
+        "accumulate_component_product_local_inplace($module, fields_addr, coords_x, "
+        "coords_y, component, multiplier, accumulator, /)\n--\n\n"
+        "Accumulate `sampled_field * multiplier` into `accumulator` in place.",
     },
     {
         "accumulate_component_product_plan_local_inplace",
         native_method_boundary<accumulate_component_product_plan_local_inplace>,
         METH_VARARGS,
-        "Accumulate field-component times a complex grid with a precomputed rank-local plan and no MPI reduction.",
+        "accumulate_component_product_plan_local_inplace($module, plan, multiplier, "
+        "accumulator, /)\n--\n\n"
+        "Plan-based in-place accumulation of `sampled_field * multiplier`.",
     },
     {
         "accumulate_component_product_plan_points_local_inplace",
         native_method_boundary<accumulate_component_product_plan_points_local_inplace>,
         METH_VARARGS,
-        "Accumulate selected field-component products with a precomputed rank-local plan and no MPI reduction.",
+        "accumulate_component_product_plan_points_local_inplace($module, plan, "
+        "indices, values, accumulator, /)\n--\n\n"
+        "Plan-based in-place accumulation for selected flat point indices.",
     },
     {
         "accumulate_component_product_plan_configured_local_inplace",
         native_method_boundary<
             accumulate_component_product_plan_configured_local_inplace>,
         METH_VARARGS,
-        "Accumulate configured selected field-component products without reparsing indices.",
+        "accumulate_component_product_plan_configured_local_inplace($module, plan, "
+        "values, accumulator, /)\n--\n\n"
+        "Accumulate products using indices cached in `plan`.",
     },
     {
         "accumulate_component_difference_product_plan_configured_local_inplace",
         native_method_boundary<
             accumulate_component_difference_product_plan_configured_local_inplace>,
         METH_VARARGS,
-        "Accumulate configured forward values times the current-minus-previous field derivative.",
+        "accumulate_component_difference_product_plan_configured_local_inplace($module, "
+        "plan, values, dt, accumulator, /)\n--\n\n"
+        "Accumulate values times the current-minus-previous field derivative.",
     },
     {
         "reduce_complex_grid_sum",
         native_method_boundary<reduce_complex_grid_sum>,
         METH_VARARGS,
-        "Sum a complex grid across the active Meep process group.",
+        "reduce_complex_grid_sum($module, local_grid, /)\n--\n\n"
+        "MPI-sum a complex grid over the active Meep process group.",
     },
     {
         "reduce_complex_grid_sum_inplace",
         native_method_boundary<reduce_complex_grid_sum_inplace>,
         METH_VARARGS,
-        "Sum a writable complex grid in place across the active Meep process group.",
+        "reduce_complex_grid_sum_inplace($module, local_grid, /)\n--\n\n"
+        "MPI-sum a complex grid in place over the active Meep process group.",
     },
     {
         "reduce_real_grid_sum_inplace",
         native_method_boundary<reduce_real_grid_sum_inplace>,
         METH_VARARGS,
-        "Sum a writable real grid in place across the active Meep process group.",
+        "reduce_real_grid_sum_inplace($module, local_grid, /)\n--\n\n"
+        "MPI-sum a real grid in place over the active Meep process group.",
     },
     {
         "create_tabulated_cubic",
         native_method_boundary<create_tabulated_cubic>,
         METH_VARARGS,
-        "Create a native callable from piecewise cubic complex coefficients.",
+        "create_tabulated_cubic($module, breaks, coefficients, /)\n--\n\n"
+        "Create a native callable from cubic polynomial coefficients.",
     },
     {
         "create_tabulated_real_cubic_bank",
         native_method_boundary<create_tabulated_real_cubic_bank>,
         METH_VARARGS,
-        "Create shared native callables from piecewise cubic real coefficients.",
+        "create_tabulated_real_cubic_bank($module, breaks, coefficients, /)\n--\n\n"
+        "Create one real cubic callable per shared coefficient-bank channel.",
     },
     {
         "create_tabulated_bspline_bank",
         native_method_boundary<create_tabulated_bspline_bank>,
         METH_VARARGS,
-        "Create shared native complex cubic B-spline callables.",
+        "create_tabulated_bspline_bank($module, knots, coefficients, /)\n--\n\n"
+        "Create complex cubic B-splines sharing knots and coefficients.",
     },
     {
         "create_tabulated_real_bspline_bank",
         native_method_boundary<create_tabulated_real_bspline_bank>,
         METH_VARARGS,
-        "Create shared native real cubic B-spline callables.",
+        "create_tabulated_real_bspline_bank($module, knots, coefficients, /)\n--\n\n"
+        "Create real cubic B-splines sharing knots and coefficients.",
     },
     {
         "shift_tabulated_bspline",
         native_method_boundary<shift_tabulated_bspline>,
         METH_VARARGS,
-        "Create a time-shifted view of a native tabulated B-spline.",
-    },
-    {
-        "sample_ez_grid",
-        native_method_boundary<sample_component_grid>,
-        METH_VARARGS,
-        "Compatibility alias for sample_component_grid.",
+        "shift_tabulated_bspline($module, source, time_shift, /)\n--\n\n"
+        "Create a shifted view that evaluates `source(time - time_shift)`.",
     },
     {nullptr, nullptr, 0, nullptr},
 };
@@ -7280,7 +7440,8 @@ static PyMethodDef TamaNativeSamplerMethods[] = {
 static struct PyModuleDef native_sampler_module = {
     PyModuleDef_HEAD_INIT,
     "native_sampler",
-    "Native batch sampler for Meep field points.",
+    "Rank-local field sampling, design-gradient accumulation, and adjoint sources for Meep. "
+    "Native functions accept positional arguments.",
     -1,
     TamaNativeSamplerMethods,
 };
@@ -7291,7 +7452,7 @@ PyMODINIT_FUNC PyInit_native_sampler(void) {
     if (!module) {
         return nullptr;
     }
-    if (PyModule_AddIntConstant(module, "API_VERSION", 17) < 0) {
+    if (PyModule_AddIntConstant(module, "API_VERSION", 18) < 0) {
         Py_DECREF(module);
         return nullptr;
     }

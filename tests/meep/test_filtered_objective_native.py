@@ -1,11 +1,12 @@
 """Small real-Meep checks of full FIR output and its material gradient.
 
 Run serially or with two MPI ranks. The geometry and gradient tolerances
-(0.6% for field energy; 1% for flux/modes) come from existing native tests.
+(0.6% for field energy and 1% for flux/modes) come from existing native tests.
 """
 
 import json
 
+import autograd.numpy as npa
 import meep as mp
 import numpy as np
 import pytest
@@ -13,23 +14,16 @@ import pytest
 import tama_m as tm
 
 
-def _make_objective(path):
+def _make_objective(path, *, objective=None):
     resolution = 20
     air, dielectric = mp.Medium(epsilon=1), mp.Medium(epsilon=4)
     center, size = mp.Vector3(0.013, -0.017), mp.Vector3(0.237, 0.263)
     material = mp.MaterialGrid(mp.Vector3(5, 5), air, dielectric)
-    design = tm.DesignGrid(
-        material_grid=material,
-        center=center,
-        size=size,
-        shape=(5, 5),
-        background=air,
-        design_material=dielectric,
-    )
+    design = mp.Block(center=center, size=size, material=material)
     simulation = tm.SimulationSpec(
         cell_size=mp.Vector3(6, 6),
         boundary_layers=[mp.PML(1)],
-        geometry=[mp.Block(center=center, size=size, material=material)],
+        geometry=[design],
         sources=[
             mp.Source(
                 mp.GaussianSource(frequency=0.7, fwidth=0.4),
@@ -51,11 +45,10 @@ def _make_objective(path):
     targets = []
     for index in range(target_count):
         if path.startswith("field"):
-            target = tm.FieldRegionTarget(
+            target = tm.FieldTarget(
                 positions,
                 mp.Ez,
                 sample_shape=(2,),
-                spatial_weights=(0.6, 1.4),
             )
         elif path.startswith("flux"):
             target = tm.FluxTarget(
@@ -75,20 +68,17 @@ def _make_objective(path):
                 eig_parity=mp.ODD_Z,
             )
         targets.append(target)
-    return tm.MultiTDAObjective(
+    return tm.BroadbandTDAObjective(
         design=design,
         simulation=simulation,
         targets=targets,
         t_final=100.0,
         dt=0.5 / resolution,
-        sampling_interval=1,
         wavelength_bands=(
             [(1.1, 2.0)] if target_count == 1 else [(1.1, 1.5), (1.5, 2.0)]
         ),
-        weights=[1.0] if target_count == 1 else [0.7, 1.3],
+        objective=objective,
         kernel_length=1001,
-        pixel_chunk=5,
-        reuse_simulation=False,
         target_history_block_size=1 if path.endswith("distributed") else None,
     )
 
@@ -103,6 +93,27 @@ PATHS = (
     "eigenmode",
     "eigenmode_multi",
 )
+
+
+@pytest.mark.parametrize("path", ("flux_distributed", "eigenmode_multi"))
+def test_joint_flux_and_modal_gradients(path):
+    def objective(bands, dt):
+        first, second = bands
+        return 0.5 * dt * npa.sum(npa.abs(first - 0.4 * second) ** 2)
+
+    problem = _make_objective(path, objective=objective)
+    rng = np.random.default_rng(942)
+    density = rng.uniform(0.25, 0.85, 25)
+    direction = rng.normal(size=25)
+    direction /= np.linalg.norm(direction)
+    _, gradient = problem.fom_and_grad(density)
+    step = 3e-4
+    fd = (
+        problem.fom(density + step * direction)
+        - problem.fom(density - step * direction)
+    ) / (2 * step)
+    assert abs(fd) > 1e-6
+    assert gradient @ direction == pytest.approx(fd, rel=1e-6)
 
 
 @pytest.mark.parametrize("path", PATHS)
@@ -194,7 +205,7 @@ def test_filtered_distributed_matches_deduplicated_history(kind):
     reference_value, reference_gradient = reference.fom_and_grad(density)
     value, gradient = distributed.fom_and_grad(density)
     assert reference._uses_deduplicated_monitors
-    assert reference.last_target_history_mode == "legacy"
+    assert reference.last_target_history_mode == "full_history"
     assert distributed.last_target_history_mode == "distributed"
     np.testing.assert_allclose(value, reference_value, rtol=1e-12, atol=1e-12)
     np.testing.assert_allclose(gradient, reference_gradient, rtol=1e-10, atol=1e-12)

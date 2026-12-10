@@ -1,17 +1,19 @@
 from contextlib import contextmanager
-from pathlib import Path
 
+import autograd.numpy as npa
+from autograd.extend import defvjp, primitive
+from _objective_test_helpers import custom_make_spec
 import meep as mp
 import numpy as np
 import pytest
 import scipy.interpolate as spi
 
 import tama_m as tm
-import tama_m.multi_tda_objective as multi_tda_module
+import tama_m.broadband_tda_objective as broadband_module
 from tama_m.sampling_grid import FastPointMonitor as _NativePointMonitor
 
 
-class _LegacyPointMonitor:
+class _ReferencePointMonitor:
     def __init__(self, sim, component, positions):
         self.sim = sim
         self.component = component
@@ -44,7 +46,7 @@ class _LegacyPointMonitor:
         return self._native_monitor.indexed_transpose_stencil()
 
 
-def _legacy_cubic_source(times, values):
+def _reference_cubic_source(times, values):
     values = np.asarray(values)
     is_real = not np.iscomplexobj(values) or not np.any(values.imag != 0.0)
     interpolation = spi.interp1d(
@@ -59,19 +61,19 @@ def _legacy_cubic_source(times, values):
     return lambda time: complex(interpolation(time))
 
 
-def _legacy_cubic_sources(times, values):
+def _reference_cubic_sources(times, values):
     values = np.asarray(values)
     return tuple(
-        _legacy_cubic_source(times, values[:, channel])
+        _reference_cubic_source(times, values[:, channel])
         for channel in range(values.shape[1])
     )
 
 
-def _legacy_shifted_cubic_source(source, time_shift):
+def _reference_shifted_cubic_source(source, time_shift):
     return lambda time: source(time - time_shift)
 
 
-def _legacy_forward_loop(
+def _reference_forward_loop(
     sim,
     monitor_bindings,
     native_history,
@@ -110,35 +112,31 @@ def _legacy_forward_loop(
 
 
 @contextmanager
-def _legacy_python_paths():
-    original_monitor = multi_tda_module.FastPointMonitor
-    original_source = multi_tda_module._tabulated_cubic_source
-    original_sources = multi_tda_module._tabulated_cubic_sources
-    original_shift = multi_tda_module._shift_tabulated_cubic_source
-    original_forward_loop = multi_tda_module._run_native_forward_loop
+def _reference_python_paths():
+    original_monitor = broadband_module.FastPointMonitor
+    original_sources = broadband_module._tabulated_cubic_sources
+    original_shift = broadband_module._shift_tabulated_cubic_source
+    original_forward_loop = broadband_module._run_native_forward_loop
     try:
-        multi_tda_module.FastPointMonitor = _LegacyPointMonitor
-        multi_tda_module._tabulated_cubic_source = _legacy_cubic_source
-        multi_tda_module._tabulated_cubic_sources = _legacy_cubic_sources
-        multi_tda_module._shift_tabulated_cubic_source = _legacy_shifted_cubic_source
-        multi_tda_module._run_native_forward_loop = _legacy_forward_loop
+        broadband_module.FastPointMonitor = _ReferencePointMonitor
+        broadband_module._tabulated_cubic_sources = _reference_cubic_sources
+        broadband_module._shift_tabulated_cubic_source = _reference_shifted_cubic_source
+        broadband_module._run_native_forward_loop = _reference_forward_loop
         yield
     finally:
-        multi_tda_module.FastPointMonitor = original_monitor
-        multi_tda_module._tabulated_cubic_source = original_source
-        multi_tda_module._tabulated_cubic_sources = original_sources
-        multi_tda_module._shift_tabulated_cubic_source = original_shift
-        multi_tda_module._run_native_forward_loop = original_forward_loop
+        broadband_module.FastPointMonitor = original_monitor
+        broadband_module._tabulated_cubic_sources = original_sources
+        broadband_module._shift_tabulated_cubic_source = original_shift
+        broadband_module._run_native_forward_loop = original_forward_loop
 
 
 def _make_objective(
-    reuse_simulation=False,
+    custom_make=False,
     use_simulation_spec=False,
     max_frequency=None,
     t_final=1.0,
     reconstruction_window="kaiser",
     source_amplitude=1.0,
-    adjoint_source_amplitude=1.0,
     force_complex_fields=False,
     mixed_targets=False,
     regional_targets=False,
@@ -150,6 +148,7 @@ def _make_objective(
     band_indices=None,
     target_history_block_size=None,
     full_vector_sources=False,
+    objective=None,
 ):
     resolution = 8
     dt = 0.5 / resolution
@@ -181,23 +180,9 @@ def _make_objective(
         mp.Vector3(2, 2),
         air,
         dielectric,
-        do_averaging=False,
     )
-    design = tm.DesignGrid(
-        material_grid=material_grid,
-        center=design_center,
-        size=design_size,
-        shape=(2, 2),
-        background=air,
-        design_material=dielectric,
-    )
-    geometry = [
-        mp.Block(
-            center=design_center,
-            size=design_size,
-            material=material_grid,
-        )
-    ]
+    design = mp.Block(center=design_center, size=design_size, material=material_grid)
+    geometry = [design]
 
     def sim_factory(sources=None):
         return mp.Simulation(
@@ -222,14 +207,16 @@ def _make_objective(
             )
         }
         if (
-            reuse_simulation
-            or use_simulation_spec
+            use_simulation_spec
+            or custom_make
             or regional_targets
             or flux_targets
             or eigenmode_targets
         )
         else {"sim_factory": sim_factory}
     )
+    if custom_make:
+        custom_make_spec(simulation_args["simulation"])
     selected_band_indices = (
         tuple(range(2)) if band_indices is None else tuple(band_indices)
     )
@@ -240,13 +227,6 @@ def _make_objective(
         )
         if flux_target_positions is None
         else flux_target_positions
-    )
-    regional_spatial_weights = (
-        ((0.75, 1.25), (0.5, 1.0, 1.5))
-        if regional_target_positions is None
-        else tuple(
-            tuple(1.0 for _ in positions) for positions in regional_target_positions
-        )
     )
     regional_target_positions = (
         (
@@ -299,15 +279,13 @@ def _make_objective(
             else (
                 {
                     "targets": [
-                        tm.PointTarget(
+                        tm.FieldTarget(
                             monitor_positions[0],
                             mp.Ex,
-                            adjoint_source_amplitude=1.0,
                         ),
-                        tm.PointTarget(
+                        tm.FieldTarget(
                             monitor_positions[1],
                             mp.Ey,
-                            adjoint_source_amplitude=1.0,
                         ),
                     ]
                 }
@@ -315,40 +293,41 @@ def _make_objective(
                 else (
                     {
                         "targets": [
-                            tm.FieldRegionTarget(
+                            tm.FieldTarget(
                                 regional_target_positions[band_index],
                                 mp.Ez,
                                 sample_shape=(
                                     len(regional_target_positions[band_index]),
                                 ),
-                                spatial_weights=regional_spatial_weights[band_index],
                             )
                             for band_index in selected_band_indices
                         ]
                     }
                     if regional_targets
                     else {
-                        "monitor_positions": monitor_positions,
-                        "component": mp.Ez,
-                        "adjoint_source_amplitude": adjoint_source_amplitude,
+                        "targets": [
+                            tm.FieldTarget(
+                                monitor_positions[i],
+                                mp.Ez,
+                            )
+                            for i in selected_band_indices
+                        ],
                     }
                 )
             )
         )
     )
-    return tm.MultiTDAObjective(
+    return tm.BroadbandTDAObjective(
         design=design,
         t_final=t_final,
         wavelength_bands=[
             ((0.5, 0.7), (0.7, 0.9))[band_index] for band_index in selected_band_indices
         ],
-        weights=[(1.0, 0.8)[band_index] for band_index in selected_band_indices],
+        objective=objective,
         kernel_length=5,
-        pixel_chunk=2,
         dt=dt,
         max_frequency=max_frequency,
         reconstruction_window=reconstruction_window,
-        reuse_simulation=reuse_simulation,
         target_history_block_size=target_history_block_size,
         **simulation_args,
         **target_args,
@@ -377,7 +356,7 @@ def _use_serial_target_transforms(objective):
 
 
 @pytest.mark.parametrize("target_kind", ("regional", "flux"))
-def test_blockwise_builtin_target_history_matches_serial_legacy(target_kind):
+def test_blockwise_builtin_target_history_matches_serial_reference(target_kind):
     if mp.count_processors() != 1:
         pytest.skip("serial parity check")
     target_args = (
@@ -389,13 +368,13 @@ def test_blockwise_builtin_target_history_matches_serial_legacy(target_kind):
     reference_value, reference_gradient = _make_objective(
         use_simulation_spec=True,
         **target_args,
-    ).evaluate(x, need_gradient=True)
+    ).evaluate(x)
     blockwise = _make_objective(
         use_simulation_spec=True,
         target_history_block_size=1,
         **target_args,
     )
-    value, gradient = blockwise.evaluate(x, need_gradient=True)
+    value, gradient = blockwise.evaluate(x)
 
     assert blockwise.last_target_history_mode == "distributed"
     assert blockwise.last_target_history_layout["peak_work_columns"] <= 1
@@ -408,7 +387,7 @@ def test_blockwise_builtin_target_history_matches_serial_legacy(target_kind):
     )
 
 
-def test_custom_regional_callback_keeps_legacy_history_path():
+def test_custom_regional_callback_uses_full_history():
     if mp.count_processors() != 1:
         pytest.skip("serial fallback check")
     x = np.full(4, 0.5)
@@ -420,18 +399,17 @@ def test_custom_regional_callback_keeps_legacy_history_path():
         use_simulation_spec=True,
         regional_targets=True,
         regional_target_positions=regions,
-    ).evaluate(x, need_gradient=True)
+    ).evaluate(x)
     objective = _make_objective(
         use_simulation_spec=True,
         regional_targets=True,
         regional_target_positions=regions,
         target_history_block_size=1,
+        objective=_summed_field_energy,
     )
-    objective.fom_fn = lambda history, dt: (0.5 * dt * np.sum(np.abs(history) ** 2))
-    objective.adjoint_signal_fn = lambda history, dt: np.conjugate(history)
-    value, gradient = objective.evaluate(x, need_gradient=True)
+    value, gradient = objective.evaluate(x)
 
-    assert objective.last_target_history_mode == "legacy"
+    assert objective.last_target_history_mode == "full_history"
     assert objective.last_target_history_layout is None
     assert np.allclose(value, reference_value, rtol=1.0e-12, atol=1.0e-12)
     assert np.allclose(
@@ -450,13 +428,13 @@ def test_distributed_target_failure_cleans_native_history_memmaps():
         regional_targets=True,
         target_history_block_size=1,
     )
-    history_paths = []
+    history_files = []
     make_history_memmap = objective._make_history_memmap
 
     def tracked_memmap(shape, *, dtype=None):
-        history, path = make_history_memmap(shape, dtype=dtype)
-        history_paths.append(path)
-        return history, path
+        history, file = make_history_memmap(shape, dtype=dtype)
+        history_files.append(file)
+        return history, file
 
     objective._make_history_memmap = tracked_memmap
     transform = objective._distributed_builtin_band_objectives
@@ -467,19 +445,45 @@ def test_distributed_target_failure_cleans_native_history_memmaps():
 
     objective._distributed_builtin_band_objectives = fail_target_transform
     with pytest.raises(RuntimeError, match="injected target failure"):
-        objective.evaluate(np.full(4, 0.5), need_gradient=True)
+        objective.evaluate(np.full(4, 0.5))
 
-    assert history_paths
-    assert all(not Path(path).exists() for path in history_paths)
+    assert history_files
+    assert all(file.closed for file in history_files)
     objective._distributed_builtin_band_objectives = transform
     assert np.isfinite(objective.fom(np.full(4, 0.5)))
 
 
+def _summed_field_energy(bands, dt):
+    return 0.5 * dt * sum(npa.sum(npa.abs(field) ** 2) for field in bands)
+
+
+def _objective_with_rank_local_failure(stage):
+    @primitive
+    def score(value):
+        if stage == "objective" and mp.my_rank() == 1:
+            raise ValueError("intentional objective callback failure")
+        return value
+
+    def score_vjp(answer, value):
+        def pullback(covector):
+            if stage == "pullback" and mp.my_rank() == 1:
+                raise ValueError("intentional pullback callback failure")
+            return covector
+
+        return pullback
+
+    defvjp(score, score_vjp)
+    return lambda bands, dt: score(_summed_field_energy(bands, dt))
+
+
 @pytest.mark.mpi2
-@pytest.mark.parametrize("eigenmode_targets", (False, True), ids=("band", "modal"))
-@pytest.mark.parametrize("failure_stage", ("fom", "adjoint"))
-def test_multi_tda_rank_local_callback_failure_is_synchronized(
-    eigenmode_targets, failure_stage
+@pytest.mark.parametrize("eigenmode_targets", (False, True), ids=("field", "modal"))
+@pytest.mark.parametrize(
+    ("failure_stage", "need_gradient"),
+    (("objective", False), ("objective", True), ("pullback", True)),
+)
+def test_rank_local_objective_failure_is_synchronized(
+    eigenmode_targets, failure_stage, need_gradient
 ):
     if mp.count_processors() < 2:
         pytest.skip("requires at least two MPI ranks")
@@ -487,39 +491,8 @@ def test_multi_tda_rank_local_callback_failure_is_synchronized(
     objective = _make_objective(
         use_simulation_spec=True,
         eigenmode_targets=eigenmode_targets,
+        objective=_objective_with_rank_local_failure(failure_stage),
     )
-
-    def fom_fn(history, dt):
-        if failure_stage == "fom" and mp.my_rank() == 1:
-            raise ValueError("intentional FoM callback failure")
-        return float(0.5 * np.sum(np.abs(history) ** 2) * dt)
-
-    def adjoint_signal_fn(history, dt):
-        if failure_stage == "adjoint" and mp.my_rank() == 1:
-            raise ValueError("intentional adjoint callback failure")
-        return np.conjugate(history)
-
-    objective.fom_fn = fom_fn
-    objective.adjoint_signal_fn = adjoint_signal_fn
-    expected_error = ValueError if mp.my_rank() == 1 else RuntimeError
-    message = "intentional.*callback failure" if mp.my_rank() == 1 else "another.*rank"
-    with pytest.raises(expected_error, match=message):
-        objective.fom_and_grad(np.full(4, 0.5))
-
-
-@pytest.mark.mpi2
-@pytest.mark.parametrize("need_gradient", (False, True))
-def test_multi_tda_rank_local_scalarization_failure_is_synchronized(need_gradient):
-    if mp.count_processors() < 2:
-        pytest.skip("requires at least two MPI ranks")
-
-    def scalarization(values):
-        if mp.my_rank() == 1:
-            raise ValueError("intentional scalarization callback failure")
-        return float(np.sum(values)), np.ones_like(values)
-
-    objective = _make_objective(use_simulation_spec=True)
-    objective.scalarization_fn = scalarization
     expected_error = ValueError if mp.my_rank() == 1 else RuntimeError
     message = "intentional.*callback failure" if mp.my_rank() == 1 else "another.*rank"
     with pytest.raises(expected_error, match=message):
@@ -528,20 +501,19 @@ def test_multi_tda_rank_local_scalarization_failure_is_synchronized(need_gradien
 
 @pytest.mark.mpi4
 @pytest.mark.mpi8
-def test_multi_tda_scalarization_failure_stays_within_active_process_group():
+def test_objective_failure_stays_within_active_process_group():
     if mp.comm.Get_size() not in (4, 8):
         pytest.skip("requires four or eight MPI ranks")
 
     group_index = mp.divide_parallel_processes(2)
     try:
 
-        def scalarization(values):
+        def group_objective(bands, dt):
             if group_index == 0 and mp.my_rank() == 1:
                 raise ValueError("intentional subgroup callback failure")
-            return float(np.sum(values)), np.ones_like(values)
+            return _summed_field_energy(bands, dt)
 
-        objective = _make_objective(use_simulation_spec=True)
-        objective.scalarization_fn = scalarization
+        objective = _make_objective(use_simulation_spec=True, objective=group_objective)
         if group_index == 0:
             expected_error = ValueError if mp.my_rank() == 1 else RuntimeError
             with pytest.raises(expected_error, match="callback|another.*rank"):
@@ -555,25 +527,14 @@ def test_multi_tda_scalarization_failure_stays_within_active_process_group():
 
 
 @pytest.mark.mpi2
-def test_native_multi_tda_per_band_callbacks_match_defaults():
+def test_native_joint_objective_matches_builtin_field_energy():
     if mp.count_processors() < 2:
         pytest.skip("requires at least two MPI ranks")
 
-    reference_value, reference_gradient = _make_objective().evaluate(
-        np.zeros(4),
-        need_gradient=True,
-    )
+    reference_value, reference_gradient = _make_objective().evaluate(np.zeros(4))
 
-    objective = _make_objective()
-    objective.fom_fn = (
-        lambda history, dt: 0.5 * dt * np.sum(np.abs(history) ** 2),
-        None,
-    )
-    objective.adjoint_signal_fn = (
-        lambda history, dt: np.conjugate(history),
-        None,
-    )
-    value, gradient = objective.evaluate(np.zeros(4), need_gradient=True)
+    objective = _make_objective(objective=_summed_field_energy)
+    value, gradient = objective.evaluate(np.zeros(4))
 
     assert np.allclose(value, reference_value, rtol=1.0e-12, atol=1.0e-12)
     assert np.allclose(
@@ -585,58 +546,43 @@ def test_native_multi_tda_per_band_callbacks_match_defaults():
 
 
 @pytest.mark.mpi2
-def test_multi_tda_rejects_rank_inconsistent_per_band_callbacks():
+def test_broadband_rejects_rank_inconsistent_objective_presence():
     if mp.count_processors() < 2:
         pytest.skip("requires at least two MPI ranks")
 
-    callback = lambda history, dt: 0.5 * dt * np.sum(np.abs(history) ** 2)
-    objective = _make_objective()
-    objective.fom_fn = (callback, None) if mp.my_rank() == 0 else (None, callback)
-
-    with pytest.raises(RuntimeError, match="fom_fn.*each band"):
-        objective._validate_runtime_band_callbacks(validate_pairs=False)
+    callback = _summed_field_energy if mp.my_rank() == 0 else None
+    with pytest.raises(RuntimeError, match="objective"):
+        _make_objective(objective=callback).fom(np.full(4, 0.5))
 
 
 @pytest.mark.mpi2
-def test_native_multi_tda_paths_match_legacy_python_paths():
+def test_native_broadband_tda_paths_match_reference_python_paths():
     if mp.count_processors() < 2:
         pytest.skip("requires at least two MPI ranks")
 
-    legacy_objective = _make_objective()
-    _use_serial_target_transforms(legacy_objective)
-    with _legacy_python_paths():
-        legacy_value, legacy_gradient = legacy_objective.evaluate(
-            np.zeros(4),
-            need_gradient=True,
-        )
+    reference_objective = _make_objective()
+    _use_serial_target_transforms(reference_objective)
+    with _reference_python_paths():
+        reference_value, reference_gradient = reference_objective.evaluate(np.zeros(4))
 
-    native_value, native_gradient = _make_objective().evaluate(
-        np.zeros(4),
-        need_gradient=True,
-    )
+    native_value, native_gradient = _make_objective().evaluate(np.zeros(4))
 
-    assert np.allclose(native_value, legacy_value, rtol=1.0e-12, atol=1.0e-12)
+    assert np.allclose(native_value, reference_value, rtol=1.0e-12, atol=1.0e-12)
     assert np.allclose(
         native_gradient,
-        legacy_gradient,
+        reference_gradient,
         rtol=1.0e-11,
         atol=1.0e-12,
     )
 
     regional_value, regional_gradient = _make_objective(
         regional_targets=True,
-        use_simulation_spec=True,
-    ).evaluate(
-        np.zeros(4),
-        need_gradient=True,
-    )
+        custom_make=True,
+    ).evaluate(np.zeros(4))
     reused_value, reused_gradient = _make_objective(
         regional_targets=True,
-        reuse_simulation=True,
-    ).evaluate(
-        np.zeros(4),
-        need_gradient=True,
-    )
+        use_simulation_spec=True,
+    ).evaluate(np.zeros(4))
 
     assert np.allclose(
         reused_value,
@@ -653,18 +599,12 @@ def test_native_multi_tda_paths_match_legacy_python_paths():
 
     separate_value, separate_gradient = _make_objective(
         eigenmode_targets=True,
-        use_simulation_spec=True,
-    ).evaluate(
-        np.zeros(4),
-        need_gradient=True,
-    )
+        custom_make=True,
+    ).evaluate(np.zeros(4))
     reused_value, reused_gradient = _make_objective(
         eigenmode_targets=True,
-        reuse_simulation=True,
-    ).evaluate(
-        np.zeros(4),
-        need_gradient=True,
-    )
+        use_simulation_spec=True,
+    ).evaluate(np.zeros(4))
 
     assert np.allclose(
         reused_value,
@@ -687,7 +627,7 @@ def test_multiple_eigenmode_targets_stream_and_match_independent_bands(
     if mp.count_processors() < 2:
         pytest.skip("requires at least two MPI ranks")
 
-    native_forward_loop = multi_tda_module._run_native_forward_loop
+    native_forward_loop = broadband_module._run_native_forward_loop
     monitor_widths = []
 
     def record_monitor_widths(sim, monitor_bindings, native_history, **kwargs):
@@ -705,38 +645,35 @@ def test_multiple_eigenmode_targets_stream_and_match_independent_bands(
         raise AssertionError("raw point-monitor histories were allocated")
 
     monkeypatch.setattr(
-        multi_tda_module,
+        broadband_module,
         "_run_native_forward_loop",
         record_monitor_widths,
     )
     monkeypatch.setattr(
-        multi_tda_module,
+        broadband_module,
         "FastPointMonitor",
         reject_raw_point_histories,
     )
 
-    scalarization_weights = np.asarray((0.4, 1.7))
+    band_weights = (0.4, 1.7)
+
+    def weighted_modal_energy(bands, dt):
+        return dt * sum(
+            w * npa.sum(npa.abs(a) ** 2) for w, a in zip(band_weights, bands)
+        )
+
     combined_objective = _make_objective(
         eigenmode_targets=True,
         use_simulation_spec=True,
+        objective=weighted_modal_energy,
     )
-    combined_objective.scalarization_fn = lambda values: (
-        float(scalarization_weights @ values),
-        scalarization_weights,
-    )
-    combined_value, combined_gradient = combined_objective.evaluate(
-        np.zeros(4),
-        need_gradient=True,
-    )
+    combined_value, combined_gradient = combined_objective.evaluate(np.zeros(4))
     independent_results = [
         _make_objective(
             eigenmode_targets=True,
             use_simulation_spec=True,
             band_indices=(band_index,),
-        ).evaluate(
-            np.zeros(4),
-            need_gradient=True,
-        )
+        ).evaluate(np.zeros(4))
         for band_index in range(2)
     ]
 
@@ -746,7 +683,7 @@ def test_multiple_eigenmode_targets_stream_and_match_independent_bands(
         sum(
             weight * value
             for weight, (value, _) in zip(
-                scalarization_weights,
+                band_weights,
                 independent_results,
             )
         ),
@@ -758,7 +695,7 @@ def test_multiple_eigenmode_targets_stream_and_match_independent_bands(
         sum(
             weight * gradient
             for weight, (_, gradient) in zip(
-                scalarization_weights,
+                band_weights,
                 independent_results,
             )
         ),
@@ -768,29 +705,23 @@ def test_multiple_eigenmode_targets_stream_and_match_independent_bands(
 
 
 @pytest.mark.mpi2
-def test_native_mixed_target_groups_match_legacy_python_paths():
+def test_native_mixed_target_groups_match_reference_python_paths():
     if mp.count_processors() < 2:
         pytest.skip("requires at least two MPI ranks")
 
-    legacy_objective = _make_objective(mixed_targets=True)
-    _use_serial_target_transforms(legacy_objective)
-    with _legacy_python_paths():
-        legacy_value, legacy_gradient = legacy_objective.evaluate(
-            np.zeros(4),
-            need_gradient=True,
-        )
+    reference_objective = _make_objective(mixed_targets=True)
+    _use_serial_target_transforms(reference_objective)
+    with _reference_python_paths():
+        reference_value, reference_gradient = reference_objective.evaluate(np.zeros(4))
 
     native_value, native_gradient = _make_objective(
         mixed_targets=True,
-    ).evaluate(
-        np.zeros(4),
-        need_gradient=True,
-    )
+    ).evaluate(np.zeros(4))
 
-    assert np.allclose(native_value, legacy_value, rtol=1.0e-12, atol=1.0e-12)
+    assert np.allclose(native_value, reference_value, rtol=1.0e-12, atol=1.0e-12)
     assert np.allclose(
         native_gradient,
-        legacy_gradient,
+        reference_gradient,
         rtol=1.0e-11,
         atol=1.0e-12,
     )
@@ -802,17 +733,11 @@ def test_simulation_spec_reuse_matches_separate_simulations():
         pytest.skip("requires at least two MPI ranks")
 
     separate_value, separate_gradient = _make_objective(
-        use_simulation_spec=True,
-    ).evaluate(
-        np.zeros(4),
-        need_gradient=True,
-    )
+        custom_make=True,
+    ).evaluate(np.zeros(4))
     reused_value, reused_gradient = _make_objective(
-        reuse_simulation=True,
-    ).evaluate(
-        np.zeros(4),
-        need_gradient=True,
-    )
+        use_simulation_spec=True,
+    ).evaluate(np.zeros(4))
 
     assert np.allclose(reused_value, separate_value, rtol=1.0e-12, atol=1.0e-12)
     assert np.allclose(
@@ -830,18 +755,12 @@ def test_flux_target_reuse_matches_separate_simulations():
 
     separate_value, separate_gradient = _make_objective(
         flux_targets=True,
-        use_simulation_spec=True,
-    ).evaluate(
-        np.zeros(4),
-        need_gradient=True,
-    )
+        custom_make=True,
+    ).evaluate(np.zeros(4))
     reused_value, reused_gradient = _make_objective(
         flux_targets=True,
-        reuse_simulation=True,
-    ).evaluate(
-        np.zeros(4),
-        need_gradient=True,
-    )
+        use_simulation_spec=True,
+    ).evaluate(np.zeros(4))
 
     assert np.allclose(
         reused_value,
@@ -872,10 +791,7 @@ def test_duplicate_regional_channels_match_independent_band_objectives():
         use_simulation_spec=True,
         regional_target_positions=regional_target_positions,
     )
-    combined_value, combined_gradient = combined.evaluate(
-        np.zeros(4),
-        need_gradient=True,
-    )
+    combined_value, combined_gradient = combined.evaluate(np.zeros(4))
 
     independent_values = []
     independent_gradients = []
@@ -885,10 +801,7 @@ def test_duplicate_regional_channels_match_independent_band_objectives():
             use_simulation_spec=True,
             regional_target_positions=regional_target_positions,
             band_indices=(band_index,),
-        ).evaluate(
-            np.zeros(4),
-            need_gradient=True,
-        )
+        ).evaluate(np.zeros(4))
         independent_values.append(value)
         independent_gradients.append(gradient)
 
@@ -923,10 +836,7 @@ def test_duplicate_flux_channels_match_independent_band_objectives():
         use_simulation_spec=True,
         flux_target_positions=flux_target_positions,
     )
-    combined_value, combined_gradient = combined.evaluate(
-        np.zeros(4),
-        need_gradient=True,
-    )
+    combined_value, combined_gradient = combined.evaluate(np.zeros(4))
 
     independent_values = []
     independent_gradients = []
@@ -936,10 +846,7 @@ def test_duplicate_flux_channels_match_independent_band_objectives():
             use_simulation_spec=True,
             flux_target_positions=flux_target_positions,
             band_indices=(band_index,),
-        ).evaluate(
-            np.zeros(4),
-            need_gradient=True,
-        )
+        ).evaluate(np.zeros(4))
         independent_values.append(value)
         independent_gradients.append(gradient)
 
@@ -963,7 +870,7 @@ def test_duplicate_flux_channels_match_independent_band_objectives():
 @pytest.mark.mpi4
 @pytest.mark.mpi8
 @pytest.mark.parametrize("target_kind", ("regional", "flux"))
-def test_distributed_builtin_history_matches_legacy_and_tracks_storage(
+def test_distributed_builtin_history_matches_reference_and_tracks_storage(
     target_kind,
 ):
     if mp.count_processors() < 2:
@@ -997,16 +904,13 @@ def test_distributed_builtin_history_matches_legacy_and_tracks_storage(
         use_simulation_spec=True,
         **target_args,
     )
-    reference_value, reference_gradient = reference.evaluate(
-        x,
-        need_gradient=True,
-    )
+    reference_value, reference_gradient = reference.evaluate(x)
     distributed = _make_objective(
         use_simulation_spec=True,
         target_history_block_size=1,
         **target_args,
     )
-    value, gradient = distributed.evaluate(x, need_gradient=True)
+    value, gradient = distributed.evaluate(x)
 
     assert distributed.last_target_history_mode == "distributed"
     layout = distributed.last_target_history_layout
@@ -1026,7 +930,7 @@ def test_distributed_builtin_history_matches_legacy_and_tracks_storage(
         * layout["stored_channels"]
         * layout["history_itemsize"]
     )
-    assert layout["legacy_history_bytes"] == (
+    assert layout["full_history_bytes"] == (
         layout["allocated_rows"] * layout["total_channels"] * layout["history_itemsize"]
     )
     if mp.count_processors() == 2:
@@ -1053,13 +957,13 @@ def test_distributed_flux_history_preserves_implicit_zero_components():
     reference_value, reference_gradient = _make_objective(
         flux_targets=True,
         use_simulation_spec=True,
-    ).evaluate(x, need_gradient=True)
+    ).evaluate(x)
     objective = _make_objective(
         flux_targets=True,
         use_simulation_spec=True,
         target_history_block_size=1,
     )
-    value, gradient = objective.evaluate(x, need_gradient=True)
+    value, gradient = objective.evaluate(x)
 
     layout = objective.last_target_history_layout
     assert layout["implicit_zero_channels"] > 0
@@ -1143,14 +1047,14 @@ def test_distributed_target_history_allows_an_empty_local_partition():
         regional_targets=True,
         regional_target_positions=left_region,
         use_simulation_spec=True,
-    ).evaluate(x, need_gradient=True)
+    ).evaluate(x)
     objective = _make_objective(
         regional_targets=True,
         regional_target_positions=left_region,
         use_simulation_spec=True,
         target_history_block_size=1,
     )
-    value, gradient = objective.evaluate(x, need_gradient=True)
+    value, gradient = objective.evaluate(x)
 
     layout = objective.last_target_history_layout
     assert int(mp.sum_to_all(layout["stored_channels"] == 0)) == 1
@@ -1186,7 +1090,7 @@ def test_distributed_source_construction_failure_is_synchronized():
         (ValueError, RuntimeError),
         match="intentional|another MPI rank",
     ):
-        objective.evaluate(np.full(4, 0.5), need_gradient=True)
+        objective.evaluate(np.full(4, 0.5))
 
 
 @pytest.mark.mpi2
@@ -1203,7 +1107,7 @@ def test_distributed_history_configuration_failure_is_synchronized(
             raise ValueError("intentional history configuration failure")
 
         monkeypatch.setattr(
-            multi_tda_module.FastPointMonitor,
+            broadband_module.FastPointMonitor,
             "configure_history_indices",
             fail_history_configuration,
         )
@@ -1252,7 +1156,7 @@ def test_distributed_reduction_workspace_failure_is_synchronized():
 
 
 @pytest.mark.mpi2
-@pytest.mark.parametrize("failure_stage", ("fom", "adjoint"))
+@pytest.mark.parametrize("failure_stage", ("objective", "pullback"))
 def test_duplicate_flux_callback_failure_is_synchronized(failure_stage):
     if mp.count_processors() < 2:
         pytest.skip("requires at least two MPI ranks")
@@ -1265,68 +1169,48 @@ def test_duplicate_flux_callback_failure_is_synchronized(failure_stage):
         flux_targets=True,
         use_simulation_spec=True,
         flux_target_positions=(shared_surface, shared_surface),
+        objective=_objective_with_rank_local_failure(failure_stage),
     )
 
-    def fom_fn(power, dt):
-        if failure_stage == "fom" and mp.my_rank() == 1:
-            raise ValueError("intentional FoM callback failure")
-        return np.sum(power) * dt
-
-    def adjoint_signal_fn(power, dt):
-        if failure_stage == "adjoint" and mp.my_rank() == 1:
-            raise ValueError("intentional adjoint callback failure")
-        return np.ones_like(power)
-
-    objective.fom_fn = fom_fn
-    objective.adjoint_signal_fn = adjoint_signal_fn
     with pytest.raises(
         (ValueError, RuntimeError),
         match="intentional|another MPI rank",
     ):
-        objective.evaluate(np.zeros(4), need_gradient=True)
+        objective.evaluate(np.zeros(4))
 
 
 @pytest.mark.mpi2
-def test_native_nyquist_path_matches_legacy_python_paths():
+def test_native_nyquist_path_matches_reference_python_paths():
     if mp.count_processors() < 2:
         pytest.skip("requires at least two MPI ranks")
 
-    legacy_objective = _make_objective(max_frequency=3.0)
-    _use_serial_target_transforms(legacy_objective)
-    with _legacy_python_paths():
-        legacy_value, legacy_gradient = legacy_objective.evaluate(
-            np.zeros(4),
-            need_gradient=True,
-        )
+    reference_objective = _make_objective(max_frequency=3.0)
+    _use_serial_target_transforms(reference_objective)
+    with _reference_python_paths():
+        reference_value, reference_gradient = reference_objective.evaluate(np.zeros(4))
 
     native_objective = _make_objective(max_frequency=3.0)
-    native_value, native_gradient = native_objective.evaluate(
-        np.zeros(4),
-        need_gradient=True,
-    )
+    native_value, native_gradient = native_objective.evaluate(np.zeros(4))
 
-    assert legacy_objective.last_sampling_interval == 2
+    assert reference_objective.last_sampling_interval == 2
     assert native_objective.last_sampling_interval == 2
-    assert np.allclose(native_value, legacy_value, rtol=1.0e-12, atol=1.0e-12)
+    assert np.allclose(native_value, reference_value, rtol=1.0e-12, atol=1.0e-12)
     assert np.allclose(
         native_gradient,
-        legacy_gradient,
+        reference_gradient,
         rtol=1.0e-11,
         atol=1.0e-12,
     )
 
 
-def test_multi_tda_nyquist_alignment_preserves_objective_value():
+def test_broadband_tda_nyquist_alignment_preserves_objective_value():
     design = np.zeros(4)
     full_value, _ = _make_objective().evaluate(
         design,
         need_gradient=False,
     )
     nyquist_objective = _make_objective(max_frequency=3.0)
-    nyquist_value_with_gradient, _ = nyquist_objective.evaluate(
-        design,
-        need_gradient=True,
-    )
+    nyquist_value_with_gradient, _ = nyquist_objective.evaluate(design)
     nyquist_value_only, _ = nyquist_objective.evaluate(
         design,
         need_gradient=False,
@@ -1347,20 +1231,14 @@ def test_multi_tda_nyquist_alignment_preserves_objective_value():
     )
 
 
-def test_multi_tda_nyquist_gradient_matches_full_rate_after_field_decay():
+def test_broadband_tda_nyquist_gradient_matches_full_rate_after_field_decay():
     design = np.zeros(4)
-    _, full_gradient = _make_objective(t_final=8.0).evaluate(
-        design,
-        need_gradient=True,
-    )
+    _, full_gradient = _make_objective(t_final=8.0).evaluate(design)
     _, sparse_gradient = _make_objective(
         max_frequency=3.0,
         t_final=8.0,
         reconstruction_window="hann",
-    ).evaluate(
-        design,
-        need_gradient=True,
-    )
+    ).evaluate(design)
 
     relative_error = np.linalg.norm(sparse_gradient - full_gradient) / np.linalg.norm(
         full_gradient
@@ -1368,18 +1246,18 @@ def test_multi_tda_nyquist_gradient_matches_full_rate_after_field_decay():
     assert relative_error < 1.0e-3
 
 
-def test_complex_source_phase_preserves_multi_tda_value_and_gradient():
+def test_complex_source_phase_preserves_broadband_tda_value_and_gradient():
     design = np.zeros(4)
     real_value, real_gradient = _make_objective(
         t_final=4.0,
         source_amplitude=1.0,
         force_complex_fields=True,
-    ).evaluate(design, need_gradient=True)
+    ).evaluate(design)
     imaginary_value, imaginary_gradient = _make_objective(
         t_final=4.0,
         source_amplitude=1.0j,
         force_complex_fields=True,
-    ).evaluate(design, need_gradient=True)
+    ).evaluate(design)
 
     assert np.linalg.norm(real_gradient) > 0.0
     assert np.allclose(imaginary_value, real_value, rtol=1.0e-12, atol=1.0e-15)
@@ -1389,25 +1267,3 @@ def test_complex_source_phase_preserves_multi_tda_value_and_gradient():
         rtol=1.0e-11,
         atol=1.0e-12,
     )
-
-
-def test_nonunit_adjoint_amplitude_is_rejected_before_meep_sources():
-    amplitude = 0.6 + 0.8j
-    objective = _make_objective(
-        t_final=4.0,
-        adjoint_source_amplitude=amplitude,
-        force_complex_fields=True,
-    )
-    original_factory = objective.sim_factory
-    adjoint_sources = []
-
-    def recording_factory(sources=None):
-        if sources is not None:
-            adjoint_sources.extend(sources)
-        return original_factory(sources)
-
-    objective.sim_factory = recording_factory
-    with pytest.raises(ValueError, match="requires adjoint_source_amplitude=1"):
-        objective.evaluate(np.zeros(4), need_gradient=True)
-
-    assert not adjoint_sources

@@ -11,6 +11,16 @@ if(NOT TAMA_DEPENDENCY_PREFIX)
         "containing pymeep or set MEEP_CONDA_PREFIX."
     )
 endif()
+set(MEEP_PC "${TAMA_DEPENDENCY_PREFIX}/lib/pkgconfig/meep.pc")
+if(NOT EXISTS "${MEEP_PC}")
+    message(FATAL_ERROR "Cannot verify Meep 1.35.0: missing ${MEEP_PC}")
+endif()
+file(STRINGS "${MEEP_PC}" MEEP_VERSION_LINE REGEX "^Version:")
+string(REGEX REPLACE "^Version:[ \t]*" "" MEEP_VERSION "${MEEP_VERSION_LINE}")
+string(STRIP "${MEEP_VERSION}" MEEP_VERSION)
+if(NOT MEEP_VERSION STREQUAL "1.35.0")
+    message(FATAL_ERROR "TAMA-M requires Meep 1.35.0. ${MEEP_PC} reports '${MEEP_VERSION}'.")
+endif()
 if(TAMA_DEPENDENCY_PREFIX AND UNIX)
     set(
         ENV{PATH}

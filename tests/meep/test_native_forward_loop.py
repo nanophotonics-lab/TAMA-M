@@ -2,7 +2,7 @@ import meep as mp
 import numpy as np
 import pytest
 
-import tama_m as tm
+from tama_m.design_collection import _as_design_grid
 from tama_m import native_sampler
 from tama_m.sampling_grid import FastPointMonitor, NativeDesignField
 
@@ -21,28 +21,14 @@ def _make_simulation(force_complex_fields):
         mp.Vector3(2, 2),
         air,
         dielectric,
-        do_averaging=False,
     )
     design_center = mp.Vector3()
     design_size = mp.Vector3(0.8, 0.8)
-    design = tm.DesignGrid(
-        material_grid=material_grid,
-        center=design_center,
-        size=design_size,
-        shape=(2, 2),
-        background=air,
-        design_material=dielectric,
-    )
+    design = mp.Block(center=design_center, size=design_size, material=material_grid)
     simulation = mp.Simulation(
         cell_size=mp.Vector3(3.0, 3.0),
         resolution=10,
-        geometry=[
-            mp.Block(
-                center=design_center,
-                size=design_size,
-                material=material_grid,
-            )
-        ],
+        geometry=[design],
         sources=[
             mp.Source(
                 mp.ContinuousSource(frequency=0.8),
@@ -54,7 +40,7 @@ def _make_simulation(force_complex_fields):
         force_complex_fields=force_complex_fields,
         eps_averaging=False,
     )
-    return simulation, design
+    return simulation, _as_design_grid(design, simulation)
 
 
 def _make_custom_source_simulation(source_callback):

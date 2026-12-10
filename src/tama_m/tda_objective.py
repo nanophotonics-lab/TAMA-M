@@ -1,20 +1,23 @@
+from copy import copy
 import gc
-import tempfile
 import time
-from typing import Callable, Optional, Sequence, Tuple, Union
+from typing import TYPE_CHECKING, Callable, Optional, Sequence, Tuple, Union
 
-from autograd import grad
 import autograd.numpy as npa
 import meep as mp
 import numpy as np
 
+if TYPE_CHECKING:
+    from meep.adjoint import DesignRegion
+
 from .sampling_grid import (
     FastPointMonitor,
-    _require_no_meep_symmetries,
+    _validate_meep_symmetries,
     history_storage_dtype,
     _prepare_native_material,
 )
 from .design_collection import (
+    _apply_design_update,
     _resolve_designs,
     _DesignCollection,
     _collection_components as _native_design_components,
@@ -22,6 +25,7 @@ from .design_collection import (
     _collection_requires_all_material_components as _requires_all_material_components,
 )
 from .native_design import (
+    _make_history_memmap,
     _NativeDesignAccumulator,
     _NativeDesignHistorySet,
     _run_native_adjoint_loop,
@@ -29,25 +33,24 @@ from .native_design import (
     _native_forward_step_count,
 )
 from .objectives import (
+    _field_component_fom,
+    _field_component_intensity,
+    _objective_value_and_grad,
     _adjoint_source_time,
-    _FieldRegionTarget,
-    _PointTarget,
+    _RegionFieldMonitor,
+    _PointFieldMonitor,
     _electric_components,
     _is_cartesian_2d_simulation,
     _is_cylindrical_simulation,
-    _is_magnetic_component,
-    _is_zero_source_size,
     _sample_time_from_simulation,
     _simulation_time_step,
-    _validate_adjoint_source_amplitudes,
     _validate_cylindrical_axis_target,
     _validate_cylindrical_target_position,
+    _warn_if_target_in_pml,
     _validate_indexed_monitor_support,
-    _validate_logical_adjoint_source_amplitudes,
 )
 from .flux import (
     _validate_cylindrical_surface,
-    flux_component_pairs,
     power_history,
     power_history_pullback,
 )
@@ -57,13 +60,16 @@ from .eigenmode import (
     sample_reference_mode,
 )
 from .specs import (
-    DesignGrid,
     EigenmodeCoefficientTarget,
-    FieldRegionTarget,
+    FieldTarget,
     FluxTarget,
     Near2FarTarget,
-    PointTarget,
     SimulationSpec,
+    _resolve_target_region,
+    _can_restart_forward,
+    _refresh_layout_spec,
+    _spec_for_factory,
+    _validate_field_components,
 )
 from .adaptive_chunking import AdaptiveAdjointChunkBalancer
 from .near2far import (
@@ -91,14 +97,8 @@ class TDAObjective:
     Users provide Meep simulation construction through `sim_factory`, design
     updates through `update_design`, and a point, regional-field, flux, or
     eigenmode-coefficient or discrete-frequency far-field target. The scalar
-    FoM can be customized with `fom_fn`; without an adjoint signal, autograd differentiates it
+    FoM can be customized with `objective`. Without an adjoint signal, autograd differentiates it
     with respect to the sampled target history.
-
-    Sign convention: `evaluate` / `fom_and_grad` return
-    `(fom, d fom / d rho)` with the maximization sign, matching
-    `MultiTDAObjective` and Meep adjoint's `OptimizationProblem`. Negate
-    both in the optimizer callback when driving a minimizer such as nlopt or
-    `scipy.optimize.minimize`.
     """
 
     def __init__(
@@ -107,157 +107,136 @@ class TDAObjective:
         update_design: Optional[Callable[[np.ndarray], None]] = None,
         t_final: Optional[float] = None,
         sim_factory: Optional[Callable[..., mp.Simulation]] = None,
-        monitor_position: Optional[mp.Vector3] = None,
-        component: Optional[int] = None,
-        adjoint_source_size: Optional[mp.Vector3] = None,
-        adjoint_source_amplitude: Optional[complex] = None,
-        fom_fn: Optional[Callable[[np.ndarray, float], float]] = None,
-        adjoint_signal_fn: Optional[Callable[[np.ndarray, float], np.ndarray]] = None,
+        objective: Optional[Callable[..., Union[float, complex]]] = None,
+        adjoint_signal_fn: Optional[
+            Callable[..., Union[np.ndarray, Sequence[np.ndarray]]]
+        ] = None,
         dt: Optional[float] = None,
         resolution: Optional[float] = None,
         sampling_interval: int = 1,
-        design: Optional[DesignGrid] = None,
-        designs: Optional[Sequence[DesignGrid]] = None,
+        design: Optional[Union[mp.Block, "DesignRegion"]] = None,
+        designs: Optional[Sequence[Union[mp.Block, "DesignRegion"]]] = None,
         simulation: Optional[SimulationSpec] = None,
-        target: Optional[
-            Union[
-                PointTarget,
-                FieldRegionTarget,
-                FluxTarget,
-                EigenmodeCoefficientTarget,
-                Near2FarTarget,
-            ]
-        ] = None,
+        target: Union[
+            FieldTarget, FluxTarget, EigenmodeCoefficientTarget, Near2FarTarget
+        ],
         history_dtype=np.complex128,
         chunk_balancer: Union[AdaptiveAdjointChunkBalancer, str, None] = "auto",
         max_frequency: Optional[float] = None,
         reconstruction_window: Optional[str] = "kaiser",
         reconstruction_window_params=None,
         reconstruction_half_width: int = 64,
-        reuse_simulation: bool = False,
     ) -> None:
         """Create a callable time-domain adjoint optimization problem.
 
         Args:
             update_design: Function that writes the design vector `x` into
                 the Meep geometry or material grid.
-            designs: Ordered independent DesignGrid regions, mutually exclusive
+            designs: Ordered independent design regions, mutually exclusive
                 with `design`. Variables and gradients concatenate each region's
                 C-order flattened array in this order.
-            t_final: Positive finite forward simulation end time.
+            t_final: Positive finite forward simulation end time, in units of a/c.
             sim_factory: Function returning a Meep `Simulation`. It is called
                 with no arguments for the forward run and with a source list for
                 the adjoint run. Arbitrary factories use ordinary Cartesian
                 `mp.Source` injection and do not support cylindrical gradient
                 evaluation.
-            monitor_position: Physical point at which the forward field is
-                sampled and the adjoint source is placed. For cylindrical
-                gradients, targets use `(r, 0, z)` with `r >= 0` and may lie
-                on or near `r=0`; on-axis components must satisfy modal
-                regularity.
-            component: Meep field component, e.g. `mp.Ez` or `mp.Er`.
-                Cylindrical gradients accept `Er/Ep/Ez/Hr/Hp/Hz`.
-            adjoint_source_size: Meep source size for adjoint injection.
-                With direct `SimulationSpec.make`, the default zero size uses
-                the exact indexed transpose of the point monitor. Explicit
-                nonzero Cartesian sizes use ordinary `mp.Source` injection.
-                Cylindrical gradients require zero size.
-            adjoint_source_amplitude: Logical source amplitude. Gradient
-                evaluation requires `1.0`; finite-source density
-                normalization is applied internally. Other finite values are
-                accepted only for value-only evaluation.
-            fom_fn: Optional scalar objective `fom_fn(E_t, dt)`. It must use
+            objective: Optional scalar objective `objective(E_t, dt)`. For a point or region
+                with several components it receives one unfiltered field history
+                per component in the declared order, followed by dt. It must use
                 autograd-compatible operations if `adjoint_signal_fn` is not
-                supplied.
+                supplied. A complex scalar contributes its real part to the
+                value and gradient. A nonzero imaginary part triggers one warning.
             adjoint_signal_fn: Optional manual continuous-time bilinear
                 covector provider. For monitor history `u` and returned `q`,
                 the convention is
-                `delta FoM = dt * Re(sum(q * delta u))`. It requires `fom_fn`
-                and must return the same shape as the monitor history.
-            dt: Optional legacy expected time step. The created simulation's
-                `fields.dt` is authoritative; when supplied, `dt` must
-                match it. It is used only as a fallback for simulation doubles
-                that do not expose `fields.dt`.
+                `delta FoM = dt * Re(sum(q * delta u))`. It requires `objective`
+                and must differentiate its real part. Return the same shape as
+                the monitor history. For a multi-component point or region,
+                return one covector per input field.
+            dt: Optional expected time step. The created simulation's
+                `fields.dt` is authoritative. When supplied, `dt` must
+                match it.
             resolution: Optional Meep resolution used with the simulation's
                 Courant factor to infer `dt` only when the created simulation
                 does not expose `fields.dt`.
-            sampling_interval: Dimensionless number of Meep time steps between
-                design-grid field samples. Values above one may extend the
-                forward run by less than one sparse interval to align its
+            sampling_interval: Sampling stride M, the number of Meep time steps
+                between design-grid field samples. Values above one may extend
+                the forward run by less than one sparse interval to align its
                 closing sample.
-            max_frequency: Optional maximum relevant frequency `f_max` used
-                to choose `sampling_interval` from the Nyquist criterion.
-                Include the source, objective, adjoint response, and any safety
-                margin. This does not verify the band-limit or temporal-boundary
-                assumptions. Cannot be combined with `sampling_interval > 1`.
+            max_frequency: Upper frequency bound (c/a) covering significant
+                design-region field content. Sets the stride by the Nyquist
+                criterion and cannot be combined with `sampling_interval > 1`.
             reconstruction_window: Window applied to the finite sinc used to
                 reconstruct sparse forward fields. Supported values are
                 `rectangular`/`None`, `hamming`, `hann`, `blackman`,
-                `bartlett`, and `kaiser`; `none`, `boxcar`, and `hanning` are
+                `bartlett`, and `kaiser`. The names `none`, `boxcar`, and `hanning` are
                 accepted aliases.
             reconstruction_window_params: Optional reconstruction-window
-                parameters. Only `kaiser` accepts `{"beta": value}`;
-                its default beta is 6.
-            reconstruction_half_width: Number of sparse samples on each side
-                of the finite sinc support. Default is 64.
-            design: Optional `DesignGrid` bundle. It is required for gradient
-                evaluation and fills `update_design` when that callback is
-                omitted. Value-only evaluation may omit it.
+                parameters. Only `kaiser` accepts `{"beta": value}`. The default beta is 6.
+            reconstruction_half_width: Reconstruction half-width L, the number of
+                sparse samples on each side of the reconstructed time step.
+                Default is 64.
+            design: A Meep `Block` or adjoint `DesignRegion` backed by a
+                `MaterialGrid`. It supplies the default weight update and is
+                required for a single-region gradient.
             simulation: Optional `SimulationSpec` bundle. When supplied, it
                 fills `sim_factory` and `resolution` unless those are
-                explicitly supplied. Its direct `make` path enables exact
+                explicitly supplied. The built-in `make` reuses the forward
+                simulation for the adjoint when all geometry materials are
+                Meep `Medium` or `MaterialGrid` objects. Custom factories create
+                separate simulations. Near-to-far gradients use the built-in
+                builder's fixed forward mesh, including spatial material functions.
+                The direct `make` path enables exact
                 indexed injection for zero-size Cartesian targets. It is
                 required for cylindrical gradients and supplies their forward
                 angular mode `m`.
-            target: Optional `PointTarget`, `FieldRegionTarget`,
+            target: A `FieldTarget`,
                 `FluxTarget`, `EigenmodeCoefficientTarget`, or `Near2FarTarget` bundle.
                 A regional target exposes a history whose first axis is time
                 and whose remaining axes follow `sample_shape`. It samples
                 explicitly ordered physical positions and requires direct
                 `SimulationSpec` use for gradient evaluation. A flux target
                 exposes a length-`N-1` signed-power history evaluated from
-                four tangential E/H histories at explicit surface points;
-                its electric and magnetic gradient sources are
+                the selected tangential E/H pairs at explicit surface points.
+                Its electric and magnetic gradient sources are
                 combined in one adjoint simulation. An eigenmode target
                 exposes the complex time-domain overlap with one fixed,
                 power-normalized reference mode and uses the same
                 combined-adjoint structure. A near-to-far target exposes complex
-                fields shaped `(far_points, frequencies, 6)`. Component order
+                fields shaped `(far_points, frequencies, components)`. By default the order
                 is Ex/Ey/Ez/Hx/Hy/Hz in Cartesian coordinates and
-                Er/Ep/Ez/Hr/Hp/Hz in cylindrical coordinates.
+                Er/Ep/Ez/Hr/Hp/Hz in cylindrical coordinates. An explicit selection
+                sets the output order.
                 Its default FoM sums electric-field intensity over points
                 and frequencies. It uses fixed chunks and always restarts the
                 forward simulation for exact indexed adjoint-source ownership.
             history_dtype: Real or complex floating dtype requested for
                 temporary forward field histories. Its real counterpart is
-                used automatically when Meep initializes real forward fields;
-                complex forward fields require a complex dtype.
+                used automatically when Meep initializes real forward fields.
+                Complex forward fields require a complex dtype.
             chunk_balancer: Adaptive balancer for the supplied
                 `SimulationSpec` chunk layout.
                 The default `"auto"` creates one for a direct, concrete
                 `SimulationSpec` whose `chunk_layout` is unset. Mirrors and
                 near-to-far targets disable it and reject explicit balancers.
-                Pass `None` to opt out, or supply a custom balancer. Ordinary
-                forward sources are protected automatically. Workload
-                calibration uses three to eight gradient evaluations and freezes
-                the best measured layout after the critical-rank work converges.
-                Exact indexed targets do not constrain chunk boundaries.
-                `source_boundary_mode="finite"` selects ordinary finite
-                Cartesian sources for eligible `PointTarget` entries and is
-                incompatible with exact regional, flux, and eigenmode targets.
-            reuse_simulation: Reuse the initialized forward `Simulation` for
-                the adjoint run. This requires
-                `simulation=SimulationSpec(...)`
-                and should only be enabled for restart-safe, time-invariant
-                simulations. Cylindrical reuse changes the mode from `m` to
-                `-m` before the adjoint run.
-                Near-to-far targets always reuse the initialized simulation.
+                Pass `None` to opt out, or supply a custom balancer. Calibration
+                uses three to eight gradient evaluations and retains the best
+                measured layout.
         """
+        simulation = _spec_for_factory(simulation, sim_factory)
         uses_simulation_spec = simulation is not None and (
-            sim_factory is None or getattr(sim_factory, "__self__", None) is simulation
+            sim_factory is None or sim_factory == simulation.make
         )
+        if not isinstance(
+            target,
+            (FieldTarget, FluxTarget, EigenmodeCoefficientTarget, Near2FarTarget),
+        ):
+            raise TypeError(
+                "target must be a FieldTarget, FluxTarget, EigenmodeCoefficientTarget, or Near2FarTarget"
+            )
         near2far_target = isinstance(target, Near2FarTarget)
-        resolved_designs = _resolve_designs(design, designs)
+        resolved_designs = _resolve_designs(design, designs, simulation, sim_factory)
         design = (
             _DesignCollection(resolved_designs)
             if len(resolved_designs) > 1
@@ -287,92 +266,41 @@ class TDAObjective:
             raise ValueError(
                 "Mirror simulations do not support adaptive chunk balancing"
             )
-        if design is not None:
-            update_design = (
-                update_design if update_design is not None else design.update_weights
-            )
+        if design is not None and update_design is None:
+            update_design = design.update_weights
         if simulation is not None:
             sim_factory = sim_factory if sim_factory is not None else simulation.make
             resolution = resolution if resolution is not None else simulation.resolution
-        regional_target = isinstance(target, FieldRegionTarget)
+        target = _resolve_target_region(
+            target,
+            (
+                simulation
+                if simulation is not None
+                else getattr(sim_factory, "__self__", None)
+            ),
+            resolution,
+        )
+        regional_target = isinstance(target, FieldTarget) and not target.is_point
         flux_target = isinstance(target, FluxTarget)
         eigenmode_target = isinstance(target, EigenmodeCoefficientTarget)
         mixed_surface_target = flux_target or eigenmode_target
-        if regional_target or mixed_surface_target or near2far_target:
-            conflicting = [
-                name
-                for name, value in (
-                    ("monitor_position", monitor_position),
-                    ("component", component),
-                    ("adjoint_source_size", adjoint_source_size),
-                    ("adjoint_source_amplitude", adjoint_source_amplitude),
-                )
-                if value is not None
-            ]
-            if conflicting:
-                raise ValueError(
-                    f"{type(target).__name__} cannot be combined with legacy target "
-                    "arguments: " + ", ".join(conflicting)
-                )
-            if regional_target:
-                component = target.component
-                adjoint_source_amplitude = target.adjoint_source_amplitude
-        elif target is not None:
-            monitor_position = (
-                monitor_position if monitor_position is not None else target.position
-            )
-            component = component if component is not None else target.component
-            adjoint_source_size = (
-                adjoint_source_size
-                if adjoint_source_size is not None
-                else target.adjoint_source_size
-            )
-            adjoint_source_amplitude = (
-                adjoint_source_amplitude
-                if adjoint_source_amplitude is not None
-                else target.adjoint_source_amplitude
-            )
-        if adjoint_source_amplitude is None:
-            adjoint_source_amplitude = 1.0
-
+        field_components = (
+            target.component
+            if isinstance(target, FieldTarget) and isinstance(target.component, tuple)
+            else ()
+        )
         missing = [
             name
-            for name, value in (
-                ("update_design", update_design),
-                ("t_final", t_final),
-                ("sim_factory", sim_factory),
-                (
-                    "monitor_position",
-                    (
-                        target.far_points
-                        if near2far_target
-                        else (
-                            target.positions
-                            if regional_target
-                            or mixed_surface_target
-                            or near2far_target
-                            else monitor_position
-                        )
-                    ),
-                ),
-                (
-                    "component",
-                    (
-                        mp.Ex
-                        if near2far_target
-                        else target.normal if mixed_surface_target else component
-                    ),
-                ),
-            )
+            for name, value in (("t_final", t_final), ("sim_factory", sim_factory))
             if value is None
         ]
         if missing:
             raise ValueError(
                 "TDAObjective missing required inputs: " + ", ".join(missing)
             )
-        if adjoint_signal_fn is not None and fom_fn is None:
+        if adjoint_signal_fn is not None and objective is None:
             raise ValueError(
-                "adjoint_signal_fn requires fom_fn so the objective value "
+                "adjoint_signal_fn requires objective so the objective value "
                 "and derivative remain consistent"
             )
         t_final = _positive_finite_float(t_final, "t_final")
@@ -401,11 +329,6 @@ class TDAObjective:
             reconstruction_window_params,
             reconstruction_half_width,
         )
-        if not isinstance(reuse_simulation, (bool, np.bool_)):
-            raise ValueError("reuse_simulation must be a boolean")
-        reuse_simulation = bool(reuse_simulation)
-        if reuse_simulation and not uses_simulation_spec:
-            raise ValueError("reuse_simulation=True requires SimulationSpec.make")
         if chunk_balancer is not None and not uses_simulation_spec:
             raise ValueError("adaptive chunk balancing requires SimulationSpec.make")
         has_coordinate_system_metadata = simulation is not None or design is not None
@@ -415,10 +338,10 @@ class TDAObjective:
             else bool(getattr(design, "is_cylindrical", False))
         )
         if mixed_surface_target and has_coordinate_system_metadata:
-            flux_component_pairs(
-                target.normal,
-                cylindrical=is_cylindrical,
-            )
+            if flux_target:
+                target._component_pairs(cylindrical=is_cylindrical)
+            else:
+                target._field_components(cylindrical=is_cylindrical)
             if is_cylindrical:
                 _validate_cylindrical_surface(
                     target.positions,
@@ -435,19 +358,13 @@ class TDAObjective:
             raise ValueError(
                 f"2D {type(target).__name__} normals must lie in the x-y plane"
             )
-        if (
-            mixed_surface_target
-            and chunk_balancer is not None
-            and getattr(chunk_balancer, "source_boundary_mode", "auto") == "finite"
-        ):
-            raise ValueError(
-                f"{type(target).__name__} requires exact indexed adjoint "
-                "sources and cannot "
-                "use source_boundary_mode='finite'"
-            )
 
         self.update_design = update_design
         self.sim_factory = sim_factory
+        self._run_spec = copy(simulation) if chunk_balancer is not None else simulation
+        self._run_factory = (
+            self._run_spec.make if chunk_balancer is not None else sim_factory
+        )
         self.t_final = t_final
         self.dt = dt
         self.resolution = resolution
@@ -473,114 +390,99 @@ class TDAObjective:
         self._has_coordinate_system_metadata = has_coordinate_system_metadata
         self._inferred_is_cylindrical = None
         self._is_cylindrical = is_cylindrical
-        if (
-            simulation is not None
-            and design is not None
-            and (bool(getattr(design, "is_cylindrical", False)) != self._is_cylindrical)
-        ):
-            raise ValueError(
-                "DesignGrid coordinate system must match SimulationSpec dimensions"
-            )
-        self.reuse_simulation = reuse_simulation
-        self._reuse_simulation_for_adjoint = (
-            self.reuse_simulation and uses_simulation_spec
-        )
         self.last_chunk_balance = None
         self.last_source_boundary_decision = None
         self._is_regional_target = regional_target
+        self._multi_field_components = field_components
         self._is_flux_target = flux_target
         self._is_eigenmode_target = eigenmode_target
         self._is_near2far_target = near2far_target
         self.last_far_fields = None
         self.last_actual_time = None
         self._reference_mode_fields = None
-        self.objective = (
-            _FieldRegionTarget(
-                positions=target.positions,
-                component=component,
-                sample_shape=target.sample_shape,
-                spatial_weights=target.spatial_weights,
-                adjoint_source_amplitude=adjoint_source_amplitude,
-            )
-            if regional_target
-            else (
-                target
-                if mixed_surface_target or near2far_target
-                else _PointTarget(
-                    monitor_position=monitor_position,
+        if isinstance(target, FieldTarget):
+            component = field_components[0] if field_components else target.component
+            if regional_target:
+                self._target_monitor = _RegionFieldMonitor(
+                    positions=target.positions,
                     component=component,
-                    adjoint_source_size=adjoint_source_size,
-                    adjoint_source_amplitude=adjoint_source_amplitude,
+                    sample_shape=target.sample_shape,
+                    spatial_weights=target.spatial_weights,
                 )
-            )
-        )
-        self._uses_default_fom = fom_fn is None
-        if fom_fn is None and near2far_target:
-            fom_fn = farfield_intensity
-        elif fom_fn is None and regional_target:
-            spatial_weights = npa.asarray(self.objective.spatial_weights)
+            else:
+                self._target_monitor = _PointFieldMonitor(
+                    monitor_position=target.positions,
+                    component=component,
+                )
+        else:
+            self._target_monitor = target
+        self._uses_default_fom = objective is None
+        self._warned_complex_objective = False
+        self._warned_pml_target = False
+        if objective is None and field_components:
+            objective = _field_component_intensity
+        elif objective is None and near2far_target:
+            objective = farfield_intensity
+        elif objective is None and regional_target:
+            spatial_weights = npa.asarray(self._target_monitor.spatial_weights)
 
-            def fom_fn(monitor_history, sample_dt):
+            def objective(monitor_history, sample_dt):
                 return (
                     0.5
                     * npa.sum(npa.abs(monitor_history) ** 2 * spatial_weights)
                     * sample_dt
                 )
 
-        elif fom_fn is None and flux_target:
+        elif objective is None and flux_target:
 
-            def fom_fn(power, sample_dt):
+            def objective(power, sample_dt):
                 return npa.sum(power) * sample_dt
 
-        elif fom_fn is None and eigenmode_target:
+        elif objective is None and eigenmode_target:
 
-            def fom_fn(coefficient, sample_dt):
+            def objective(coefficient, sample_dt):
                 return npa.sum(npa.abs(coefficient) ** 2) * sample_dt
 
-        self.fom_fn = fom_fn if fom_fn is not None else _default_intensity_fom
+        self.objective = objective if objective is not None else _default_intensity_fom
         self.adjoint_signal_fn = adjoint_signal_fn
-        self.design = design
-        self.designs = resolved_designs
+        self._design = design
+        self.designs = tuple(item.region for item in resolved_designs)
+        self.design = self.designs[0] if len(self.designs) == 1 else None
         if design is None:
             self.gradient_components = ()
         elif near2far_target:
             self.gradient_components = (
                 (mp.Er, mp.Ep, mp.Ez) if self._is_cylindrical else (mp.Ex, mp.Ey, mp.Ez)
             )
-        elif mixed_surface_target:
-            required = set()
-            for electric, magnetic, _ in flux_component_pairs(
-                target.normal,
-                cylindrical=self._is_cylindrical,
-            ):
-                required.update(
-                    _electric_components(
-                        electric,
-                        design.dimensions,
-                        cylindrical=self._is_cylindrical,
-                        m=getattr(simulation, "m", 0),
-                    )
+        elif mixed_surface_target or field_components:
+            if flux_target:
+                field_components = tuple(
+                    field
+                    for e, h, _ in target._component_pairs(cylindrical=is_cylindrical)
+                    for field in (e, h)
                 )
-                required.update(
-                    _electric_components(
-                        magnetic,
-                        design.dimensions,
-                        cylindrical=self._is_cylindrical,
-                        m=getattr(simulation, "m", 0),
-                    )
+            elif eigenmode_target:
+                field_components = target._field_components(cylindrical=is_cylindrical)
+            required = {
+                electric
+                for field in field_components
+                for electric in _electric_components(
+                    field,
+                    design.dimensions,
+                    cylindrical=is_cylindrical,
+                    m=getattr(simulation, "m", 0),
                 )
+            }
             self.gradient_components = tuple(
-                component
-                for component in (
-                    (mp.Er, mp.Ep, mp.Ez)
-                    if self._is_cylindrical
-                    else (mp.Ex, mp.Ey, mp.Ez)
+                c
+                for c in (
+                    (mp.Er, mp.Ep, mp.Ez) if is_cylindrical else (mp.Ex, mp.Ey, mp.Ez)
                 )
-                if component in required
+                if c in required
             )
         else:
             self.gradient_components = _electric_components(
-                component,
+                self._target_monitor.component,
                 design.dimensions,
                 cylindrical=self._is_cylindrical,
                 m=getattr(simulation, "m", 0),
@@ -595,19 +497,8 @@ class TDAObjective:
             )
 
     def _make_history_memmap(self, shape, *, dtype=None):
-        tmp = tempfile.NamedTemporaryFile(
-            prefix="tama_history_", suffix=".dat", delete=False
-        )
-        path = tmp.name
-        tmp.close()
-        return (
-            np.memmap(
-                path,
-                dtype=self.history_dtype if dtype is None else dtype,
-                mode="w+",
-                shape=shape,
-            ),
-            path,
+        return _make_history_memmap(
+            shape, self.history_dtype if dtype is None else dtype
         )
 
     def time_step(self, sim: mp.Simulation) -> float:
@@ -641,17 +532,23 @@ class TDAObjective:
         return nyquist_sampling_interval(self.max_frequency, dt)
 
     def _forward_sources_for_evaluation(self):
+        if self.chunk_balancer is not None:
+            _refresh_layout_spec(
+                self._simulation_spec,
+                self._run_spec,
+                calibrated=self.last_source_boundary_decision is not None,
+            )
         if self.chunk_balancer is None or not self._uses_concrete_simulation_spec:
             return ()
         return tuple(self._simulation_spec.resolve_sources())
 
     def _make_forward_simulation(self, forward_sources=()):
         if self.chunk_balancer is not None and self._uses_concrete_simulation_spec:
-            sim = self._simulation_spec.make(forward_sources)
+            sim = self._run_spec.make(forward_sources)
         else:
-            sim = self.sim_factory()
+            sim = self._run_factory()
         try:
-            _prepare_native_material(sim, self.design)
+            _prepare_native_material(sim, self._design)
         except BaseException:
             sim.reset_meep()
             raise
@@ -675,11 +572,11 @@ class TDAObjective:
         """
         return self.evaluate(x, need_gradient=need_gradient)
 
-    def fom(self, x: np.ndarray) -> float:
+    def fom(self, x: Optional[np.ndarray] = None) -> float:
         """Evaluate only the scalar objective value.
 
         Args:
-            x: Flat design vector passed to `update_design`.
+            x: Flat design vector. Omit for a fixed geometry with no design update.
 
         Returns:
             Scalar FoM returned by the forward-only path.
@@ -694,10 +591,12 @@ class TDAObjective:
             x: Flat design vector passed to `update_design`.
 
         Returns:
-            `(objective_value, gradient)` where `gradient` is a flat real
-            array over the design variables.
+            `(objective_value, gradient)`. The flat real gradient is with respect to
+            the MaterialGrid weights. If `update_design` maps `x` to those weights,
+            apply the map's transposed Jacobian to obtain the gradient with
+            respect to `x`.
         """
-        return self.evaluate(x, need_gradient=True)
+        return self.evaluate(x)
 
     def _fom_value_and_adjoint_signal(
         self,
@@ -722,10 +621,33 @@ class TDAObjective:
         adjoint_signal = None
         try:
             monitor_history = np.asarray(monitor_history)
-            objective_value = float(self.fom_fn(monitor_history, sample_dt))
-
-            if need_gradient:
-                if self.adjoint_signal_fn is not None:
+            if self._multi_field_components:
+                objective_value, adjoint_signal = _field_component_fom(
+                    self,
+                    monitor_history,
+                    self._multi_field_components,
+                    sample_dt,
+                    self.objective,
+                    self.adjoint_signal_fn,
+                    need_gradient=need_gradient,
+                    spatial_weights=(
+                        self._target_monitor.spatial_weights
+                        if self._is_regional_target
+                        else None
+                    ),
+                )
+            else:
+                objective_value, derivative = _objective_value_and_grad(
+                    self,
+                    self.objective,
+                    monitor_history,
+                    sample_dt,
+                    need_gradient=need_gradient and self.adjoint_signal_fn is None,
+                )
+                if derivative is not None:
+                    # Convert the sampled derivative to the continuous-time covector.
+                    adjoint_signal = np.asarray(derivative / sample_dt)
+                elif need_gradient:
                     adjoint_signal = np.asarray(
                         self.adjoint_signal_fn(monitor_history, sample_dt)
                     )
@@ -733,11 +655,6 @@ class TDAObjective:
                         raise ValueError(
                             "adjoint_signal_fn must match the monitor history shape"
                         )
-                else:
-                    # Divide the sampled Riemann-sum derivative by dt to recover
-                    # the continuous-time bilinear covector.
-                    d_fom_d_samples = grad(self.fom_fn, 0)(monitor_history, sample_dt)
-                    adjoint_signal = np.asarray(d_fom_d_samples / sample_dt)
         except Exception as exc:
             callback_error = exc
         _synchronize_callback_error(callback_error, "objective callback")
@@ -751,9 +668,12 @@ class TDAObjective:
         forward_sources,
     ):
         """Evaluate a Cartesian or cylindrical mixed-field surface target."""
-        target_name = type(self.objective).__name__
-        self.update_design(x)
-        target_positions = tuple(self.objective.positions)
+        target_name = type(self._target_monitor).__name__
+        _apply_design_update(self.update_design, x)
+        restart_forward = need_gradient and _can_restart_forward(
+            self._simulation_spec, self.sim_factory
+        )
+        target_positions = tuple(self._target_monitor.positions)
         native_history = None
         native_accumulator = None
         sim_fwd = None
@@ -765,7 +685,7 @@ class TDAObjective:
                 is_cylindrical = self._is_cylindrical
             else:
                 sim_fwd = self._make_forward_simulation(forward_sources)
-                _require_no_meep_symmetries(sim_fwd)
+                _validate_meep_symmetries(sim_fwd)
                 is_cylindrical = _is_cylindrical_simulation(sim_fwd)
                 if (
                     self._inferred_is_cylindrical is not None
@@ -776,60 +696,43 @@ class TDAObjective:
                         "simulation"
                     )
 
-            component_pairs = flux_component_pairs(
-                self.objective.normal,
-                cylindrical=is_cylindrical,
-            )
             if is_cylindrical and not self._has_coordinate_system_metadata:
                 _validate_cylindrical_surface(
                     target_positions,
-                    self.objective.normal,
-                    self.objective.spatial_weights,
+                    self._target_monitor.normal,
+                    self._target_monitor.spatial_weights,
                 )
             if not self._has_coordinate_system_metadata:
                 self._inferred_is_cylindrical = is_cylindrical
-            monitor_components = tuple(
-                dict.fromkeys(
-                    component
-                    for electric, magnetic, _ in component_pairs
-                    for component in (electric, magnetic)
+            if self._is_flux_target:
+                monitor_components = tuple(
+                    field
+                    for e, h, _ in self._target_monitor._component_pairs(
+                        cylindrical=is_cylindrical
+                    )
+                    for field in (e, h)
                 )
-            )
+            else:
+                monitor_components = self._target_monitor._field_components(
+                    cylindrical=is_cylindrical
+                )
             source_positions = tuple(
                 position for _ in monitor_components for position in target_positions
             )
-            source_amplitudes = tuple(1.0 for _ in source_positions)
             indexed_source_mask = tuple(
                 self._uses_simulation_spec for _ in source_positions
             )
 
             if self.chunk_balancer is not None:
-                source_boundary_decision = self.chunk_balancer.prepare_initial_layout(
-                    self._simulation_spec,
-                    forward_sources=forward_sources,
-                    adjoint_source_positions=source_positions,
-                    adjoint_source_sizes=tuple(mp.Vector3() for _ in source_positions),
-                    adjoint_source_amplitudes=source_amplitudes,
-                    indexed_source_mask=indexed_source_mask,
-                )
-                self.last_source_boundary_decision = source_boundary_decision
-                if any(
-                    not _is_zero_source_size(size)
-                    for size in source_boundary_decision.source_sizes
-                ):
-                    raise RuntimeError(
-                        f"{target_name} indexed adjoint source acquired a "
-                        "nonzero effective source size"
+                self.last_source_boundary_decision = (
+                    self.chunk_balancer.prepare_initial_layout(
+                        self._run_spec,
+                        forward_sources=forward_sources,
+                        adjoint_source_positions=source_positions,
+                        indexed_source_mask=indexed_source_mask,
                     )
-                source_amplitudes = tuple(source_boundary_decision.source_amplitudes)
-
-            amplitudes_by_component = {}
+                )
             point_count = len(target_positions)
-            for component_index, component in enumerate(monitor_components):
-                start = component_index * point_count
-                amplitudes_by_component[component] = source_amplitudes[
-                    start : start + point_count
-                ]
 
             balance_enabled = bool(
                 need_gradient
@@ -844,7 +747,7 @@ class TDAObjective:
             balance_timing = {"extra_seconds": 0.0}
             if sim_fwd is None:
                 sim_fwd = self._make_forward_simulation(forward_sources)
-                _require_no_meep_symmetries(sim_fwd)
+                _validate_meep_symmetries(sim_fwd)
             actual_is_cylindrical = _is_cylindrical_simulation(sim_fwd)
             if (
                 need_gradient
@@ -860,45 +763,40 @@ class TDAObjective:
                 and actual_is_cylindrical != self._is_cylindrical
             ):
                 raise ValueError(
-                    "target coordinate system does not match the forward " "simulation"
+                    "target coordinate system does not match the forward simulation"
                 )
             is_cylindrical = actual_is_cylindrical
             forward_mode = getattr(sim_fwd, "m", 0)
             forward_mode = 0 if forward_mode is None else int(forward_mode)
             if need_gradient and is_cylindrical:
                 if forward_mode not in (-1, 0, 1):
-                    raise ValueError(
-                        "cylindrical gradient evaluation currently supports "
-                        "m=-1, 0, or +1"
-                    )
+                    raise ValueError("cylindrical gradients require m=-1, 0, or +1")
                 for component in monitor_components:
                     for position, weight in zip(
                         target_positions,
-                        self.objective.spatial_weights,
+                        self._target_monitor.spatial_weights,
                     ):
-                        if weight != 0.0:
-                            _validate_cylindrical_axis_target(
-                                component,
-                                forward_mode,
-                                position,
-                            )
+                        _validate_cylindrical_axis_target(
+                            component, forward_mode, position, weight
+                        )
             if (
                 _is_cartesian_2d_simulation(sim_fwd)
-                and abs(float(self.objective.normal.z)) > 0.0
+                and abs(float(self._target_monitor.normal.z)) > 0.0
             ):
                 raise ValueError(f"2D {target_name} normals must lie in the x-y plane")
             dt = self.time_step(sim_fwd)
+            _warn_if_target_in_pml(self, sim_fwd, target_positions)
             run_history_dtype = history_storage_dtype(
                 sim_fwd,
                 self.history_dtype,
             )
             if need_gradient:
                 gradient_components = _native_design_components(
-                    sim_fwd, self.design, self.gradient_components
+                    sim_fwd, self._design, self.gradient_components
                 )
-                gradient_scale = _native_design_gradient_scale(sim_fwd, self.design)
+                gradient_scale = _native_design_gradient_scale(sim_fwd, self._design)
                 native_history = _NativeDesignHistorySet(
-                    self.design,
+                    self._design,
                     gradient_components,
                     run_history_dtype,
                     lambda shape: self._make_history_memmap(
@@ -909,7 +807,7 @@ class TDAObjective:
             if self._is_eigenmode_target and self._reference_mode_fields is None:
                 self._reference_mode_fields = sample_reference_mode(
                     sim_fwd,
-                    self.objective,
+                    self._target_monitor,
                 )
             sampling_interval = self._resolve_sampling_interval(dt)
             self.last_sampling_interval = sampling_interval
@@ -960,6 +858,8 @@ class TDAObjective:
                         sim_fwd,
                         (component,) * point_count,
                         indexed_stencil[0],
+                        positions=target_positions,
+                        weights=self._target_monitor.spatial_weights,
                     )
                     monitor_objects[component] = monitor
                     monitor_stencils[component] = indexed_stencil
@@ -1018,6 +918,8 @@ class TDAObjective:
                                 sim,
                                 (component,) * point_count,
                                 indexed_stencil[0],
+                                positions=target_positions,
+                                weights=self._target_monitor.spatial_weights,
                             )
                             monitor_stencils[component] = indexed_stencil
                         monitor_objects[component] = monitor
@@ -1117,33 +1019,32 @@ class TDAObjective:
                     for history in field_histories.values()
                 ):
                     raise RuntimeError(
-                        "forward callback count is not aligned with the "
-                        "Nyquist sampling interval"
+                        "forward callback count is not aligned with sampling_interval"
                     )
                 native_history.release_forward(
-                    keep_material_plans=self._reuse_simulation_for_adjoint
-                    and not is_cylindrical
+                    keep_material_plans=restart_forward and not is_cylindrical
                 )
 
             if self._is_eigenmode_target:
                 target_history = coefficient_history(
                     raw_histories,
                     self._reference_mode_fields,
-                    self.objective.normal,
-                    self.objective.spatial_weights,
+                    self._target_monitor.normal,
+                    self._target_monitor.spatial_weights,
+                    components=self._target_monitor._selected_components,
                     cylindrical=is_cylindrical,
                 )
             else:
                 target_history = power_history(
                     raw_histories,
-                    self.objective.normal,
-                    self.objective.spatial_weights,
+                    self._target_monitor.normal,
+                    self._target_monitor.spatial_weights,
                     cylindrical=is_cylindrical,
                 )
             fwd_timing = (
                 self.chunk_balancer.capture_timing(sim_fwd) if balance_enabled else None
             )
-            if not (need_gradient and self._reuse_simulation_for_adjoint):
+            if not restart_forward:
                 sim_fwd.reset_meep()
                 sim_fwd = None
             gc.collect()
@@ -1157,29 +1058,30 @@ class TDAObjective:
             if any(history.shape[0] < 4 for history in raw_histories.values()):
                 raise RuntimeError(
                     f"{target_name} gradient requires at least four monitor "
-                    "samples for cubic adjoint-source interpolation; "
-                    "increase t_final"
+                    "samples for cubic adjoint-source interpolation. "
+                    "Increase t_final"
                 )
             if any(history.shape[0] < 2 for history in field_histories.values()):
                 raise RuntimeError(
                     "TDAObjective gradient requires at least two field "
-                    "samples; increase t_final or decrease sampling_interval"
+                    "samples. Increase t_final or decrease sampling_interval"
                 )
 
             if self._is_eigenmode_target:
                 raw_covectors = coefficient_history_pullback(
                     raw_histories,
                     self._reference_mode_fields,
-                    self.objective.normal,
-                    self.objective.spatial_weights,
+                    self._target_monitor.normal,
+                    self._target_monitor.spatial_weights,
                     target_covector,
+                    components=self._target_monitor._selected_components,
                     cylindrical=is_cylindrical,
                 )
             else:
                 raw_covectors = power_history_pullback(
                     raw_histories,
-                    self.objective.normal,
-                    self.objective.spatial_weights,
+                    self._target_monitor.normal,
+                    self._target_monitor.spatial_weights,
                     target_covector,
                     cylindrical=is_cylindrical,
                 )
@@ -1190,7 +1092,7 @@ class TDAObjective:
                 target_history,
             )
             target_adapters = {
-                component: _FieldRegionTarget(
+                component: _RegionFieldMonitor(
                     positions=target_positions,
                     component=component,
                     sample_shape=(point_count,),
@@ -1203,23 +1105,21 @@ class TDAObjective:
             adjoint_sources = []
             for component in monitor_components:
                 component_covector = raw_covectors.pop(component)
-                component_amplitudes = amplitudes_by_component[component]
-                # Meep evaluates electric currents halfway through a step;
-                # raw magnetic monitor samples precede E by half a step.
+                # Meep evaluates electric currents halfway through a step.
+                # Raw magnetic monitor samples precede E by half a step.
                 source_end_time = source_time + dt * (
-                    1.0 if _is_magnetic_component(component) else 0.5
+                    1.0 if mp.is_magnetic(component) else 0.5
                 )
                 adjoint_sources.extend(
                     target_adapters[component].adjoint_sources(
                         component_covector,
                         monitor_times,
                         source_end_time,
-                        source_amplitudes=component_amplitudes,
                         indexed_stencils=indexed_stencils[component],
                     )
                 )
 
-            if self._reuse_simulation_for_adjoint:
+            if restart_forward:
                 if is_cylindrical and forward_mode != 0:
                     sim_fwd.change_m(-forward_mode)
                 sim_fwd.restart_fields()
@@ -1230,21 +1130,21 @@ class TDAObjective:
                 sim_adj = sim_fwd
                 sim_fwd = None
             elif is_cylindrical:
-                sim_adj = self._simulation_spec.make(
+                sim_adj = self._run_spec.make(
                     adjoint_sources,
                     m=-forward_mode,
                 )
             else:
-                sim_adj = self._simulation_spec.make(adjoint_sources)
-            _require_no_meep_symmetries(sim_adj)
-            _prepare_native_material(sim_adj, self.design)
+                sim_adj = self._run_spec.make(adjoint_sources)
+            _validate_meep_symmetries(sim_adj)
+            _prepare_native_material(sim_adj, self._design)
             native_accumulator = _NativeDesignAccumulator(
-                self.design,
+                self._design,
                 gradient_components,
                 native_history.signatures,
                 False,
             )
-            if self._reuse_simulation_for_adjoint and not is_cylindrical:
+            if restart_forward and not is_cylindrical:
                 native_accumulator.fields.update(
                     native_history.take_material_plans(sim_adj)
                 )
@@ -1265,7 +1165,7 @@ class TDAObjective:
             native_accumulator = None
 
             if balance_enabled:
-                self._simulation_spec.chunk_layout = self.chunk_balancer.rebalance(
+                self._run_spec.chunk_layout = self.chunk_balancer.rebalance(
                     sim_adj,
                     local_extra_work_seconds=(balance_timing["extra_seconds"]),
                     local_wall_seconds=(time.perf_counter() - balance_wall_start),
@@ -1274,7 +1174,7 @@ class TDAObjective:
                 self.last_chunk_balance = self.chunk_balancer.last_report
             sim_adj.reset_meep()
             sim_adj = None
-            if self._reuse_simulation_for_adjoint:
+            if restart_forward:
                 sim_fwd = None
             gc.collect()
 
@@ -1320,9 +1220,9 @@ class TDAObjective:
             raise ValueError(
                 "Mirror simulations do not support adaptive chunk balancing"
             )
-        if need_gradient and self.design is None:
+        if need_gradient and self._design is None:
             raise ValueError(
-                "TDAObjective gradient evaluation requires design=DesignGrid(...)"
+                "TDAObjective gradient evaluation requires a design region"
             )
         if (
             need_gradient
@@ -1332,21 +1232,13 @@ class TDAObjective:
             raise ValueError(
                 "SimulationSpec.m must not change after TDAObjective construction"
             )
-        if need_gradient and not (
-            self._is_flux_target
-            or self._is_eigenmode_target
-            or self._is_near2far_target
-        ):
-            _validate_logical_adjoint_source_amplitudes(
-                (self.objective.adjoint_source_amplitude,)
-            )
         if (
             need_gradient
             and self.adjoint_signal_fn is not None
-            and (self._uses_default_fom or self.fom_fn is None)
+            and (self._uses_default_fom or self.objective is None)
         ):
             raise ValueError(
-                "adjoint_signal_fn requires fom_fn so the objective value "
+                "adjoint_signal_fn requires objective so the objective value "
                 "and derivative remain consistent"
             )
         if (
@@ -1355,7 +1247,7 @@ class TDAObjective:
             and not self._uses_simulation_spec
         ):
             raise ValueError(
-                "FieldRegionTarget gradient evaluation requires "
+                "Regional FieldTarget gradient evaluation requires "
                 "simulation=SimulationSpec(...)"
             )
         forward_sources = self._forward_sources_for_evaluation()
@@ -1364,7 +1256,7 @@ class TDAObjective:
         if self._is_flux_target or self._is_eigenmode_target:
             if need_gradient and not self._uses_simulation_spec:
                 raise ValueError(
-                    f"{type(self.objective).__name__} gradient evaluation requires "
+                    f"{type(self._target_monitor).__name__} gradient evaluation requires "
                     "simulation=SimulationSpec(...)"
                 )
             return self._evaluate_mixed_surface(
@@ -1372,80 +1264,30 @@ class TDAObjective:
                 need_gradient=need_gradient,
                 forward_sources=forward_sources,
             )
-        self.update_design(x)
-        target_positions = self.objective.positions
-        if self._is_regional_target:
-            effective_adjoint_source_sizes = tuple(
-                mp.Vector3() for _ in target_positions
-            )
-            effective_adjoint_source_amplitudes = tuple(
-                self.objective.adjoint_source_amplitude for _ in target_positions
-            )
-            indexed_source_mask = tuple(
-                bool(self._uses_simulation_spec) for _ in target_positions
-            )
-        else:
-            effective_adjoint_source_sizes = (self.objective.adjoint_source_size,)
-            effective_adjoint_source_amplitudes = (
-                self.objective.adjoint_source_amplitude,
-            )
-            indexed_source_mask = (
-                bool(
-                    self._uses_simulation_spec
-                    and (
-                        self._is_cylindrical
-                        or (
-                            _is_zero_source_size(self.objective.adjoint_source_size)
-                            and getattr(
-                                self.chunk_balancer,
-                                "source_boundary_mode",
-                                "auto",
-                            )
-                            != "finite"
-                        )
-                    )
-                ),
-            )
+        _apply_design_update(self.update_design, x)
+        restart_forward = need_gradient and _can_restart_forward(
+            self._simulation_spec, self.sim_factory
+        )
+        positions = self._target_monitor.positions
+        point_weights = self._target_monitor.spatial_weights.ravel()
+        components = self._multi_field_components or (self._target_monitor.component,)
+        target_positions = positions * len(components)
+        indexed_source_mask = (self._uses_simulation_spec,) * len(target_positions)
         if self.chunk_balancer is not None:
-            if self._is_regional_target:
-                source_boundary_decision = self.chunk_balancer.prepare_initial_layout(
-                    self._simulation_spec,
+            self.last_source_boundary_decision = (
+                self.chunk_balancer.prepare_initial_layout(
+                    self._run_spec,
                     forward_sources=forward_sources,
                     adjoint_source_positions=target_positions,
-                    adjoint_source_sizes=effective_adjoint_source_sizes,
-                    adjoint_source_amplitudes=(effective_adjoint_source_amplitudes),
                     indexed_source_mask=indexed_source_mask,
                 )
-            else:
-                source_boundary_decision = self.chunk_balancer.prepare_initial_layout(
-                    self._simulation_spec,
-                    forward_sources=forward_sources,
-                    adjoint_source_positions=target_positions,
-                    adjoint_source_size=self.objective.adjoint_source_size,
-                    adjoint_source_amplitude=(self.objective.adjoint_source_amplitude),
-                    indexed_source_mask=indexed_source_mask,
-                )
-            self.last_source_boundary_decision = source_boundary_decision
-            effective_adjoint_source_sizes = source_boundary_decision.source_sizes
-            effective_adjoint_source_amplitudes = (
-                source_boundary_decision.source_amplitudes
-            )
-        if any(
-            indexed and not _is_zero_source_size(source_size)
-            for indexed, source_size in zip(
-                indexed_source_mask,
-                effective_adjoint_source_sizes,
-            )
-        ):
-            raise RuntimeError(
-                "indexed adjoint target acquired a nonzero effective source size"
             )
 
         native_history = None
         native_accumulator = None
         sim_fwd = None
         sim_adj = None
-        fwd_monitor = None
+        fwd_monitors = []
         adjoint_indexed_stencils = None
         try:
             balance_enabled = bool(
@@ -1459,7 +1301,7 @@ class TDAObjective:
             )
             balance_wall_start = time.perf_counter() if balance_enabled else None
             sim_fwd = self._make_forward_simulation(forward_sources)
-            _require_no_meep_symmetries(sim_fwd)
+            _validate_meep_symmetries(sim_fwd)
             if (
                 need_gradient
                 and getattr(sim_fwd, "symmetries", ())
@@ -1481,28 +1323,26 @@ class TDAObjective:
                         "simulation=SimulationSpec(...)"
                     )
                 if forward_mode not in (-1, 0, 1):
-                    raise ValueError(
-                        "cylindrical gradient evaluation currently supports "
-                        "m=-1, 0, or +1"
-                    )
-                for target_position in target_positions:
-                    _validate_cylindrical_axis_target(
-                        self.objective.component,
-                        forward_mode,
-                        target_position,
-                    )
+                    raise ValueError("cylindrical gradients require m=-1, 0, or +1")
+                for component in components:
+                    for target_position, weight in zip(positions, point_weights):
+                        _validate_cylindrical_axis_target(
+                            component, forward_mode, target_position, weight
+                        )
+            _validate_field_components(components, is_cylindrical)
             dt = self.time_step(sim_fwd)
+            _warn_if_target_in_pml(self, sim_fwd, positions)
             run_history_dtype = history_storage_dtype(
                 sim_fwd,
                 self.history_dtype,
             )
             if need_gradient:
                 gradient_components = _native_design_components(
-                    sim_fwd, self.design, self.gradient_components
+                    sim_fwd, self._design, self.gradient_components
                 )
-                gradient_scale = _native_design_gradient_scale(sim_fwd, self.design)
+                gradient_scale = _native_design_gradient_scale(sim_fwd, self._design)
                 native_history = _NativeDesignHistorySet(
-                    self.design,
+                    self._design,
                     gradient_components,
                     run_history_dtype,
                     lambda shape: self._make_history_memmap(
@@ -1542,24 +1382,25 @@ class TDAObjective:
 
             sample_count = {"count": 0}
             fwd_count = {"value": 0}
-            fwd_monitor = {"obj": None, "indexed_stencil": None}
             balance_timing = {"extra_seconds": 0.0}
+
+            def prepare_monitors(sim):
+                for i, component in enumerate(components):
+                    monitor = FastPointMonitor(sim, component, positions)
+                    stencil = monitor.indexed_transpose_stencil()
+                    _validate_indexed_monitor_support(
+                        sim,
+                        (component,) * len(positions),
+                        stencil[0],
+                        positions=positions,
+                        weights=point_weights,
+                    )
+                    columns = slice(i * len(positions), (i + 1) * len(positions))
+                    fwd_monitors.append((monitor, columns, stencil))
 
             if use_native_forward:
                 native_setup_start = time.perf_counter() if balance_enabled else None
-                fwd_monitor["obj"] = FastPointMonitor(
-                    sim_fwd,
-                    self.objective.component,
-                    target_positions,
-                )
-                fwd_monitor["indexed_stencil"] = fwd_monitor[
-                    "obj"
-                ].indexed_transpose_stencil()
-                _validate_indexed_monitor_support(
-                    sim_fwd,
-                    (self.objective.component,) * len(target_positions),
-                    fwd_monitor["indexed_stencil"][0],
-                )
+                prepare_monitors(sim_fwd)
                 native_setup_seconds = (
                     time.perf_counter() - native_setup_start if balance_enabled else 0.0
                 )
@@ -1570,7 +1411,7 @@ class TDAObjective:
                     native_forward_seconds,
                 ) = _run_native_forward_loop(
                     sim_fwd,
-                    ((fwd_monitor["obj"], monitor_history),),
+                    tuple((m, monitor_history[:, cols]) for m, cols, _ in fwd_monitors),
                     native_history if need_gradient else None,
                     run_until=run_until,
                     sampling_interval=forward_sampling_interval,
@@ -1595,23 +1436,10 @@ class TDAObjective:
                         )
                         grown_history[:sample_index] = monitor_history
                         monitor_history = grown_history
-                    if fwd_monitor["obj"] is None:
-                        fwd_monitor["obj"] = FastPointMonitor(
-                            s,
-                            self.objective.component,
-                            target_positions,
-                        )
-                        fwd_monitor["indexed_stencil"] = fwd_monitor[
-                            "obj"
-                        ].indexed_transpose_stencil()
-                        _validate_indexed_monitor_support(
-                            s,
-                            (self.objective.component,) * len(target_positions),
-                            fwd_monitor["indexed_stencil"][0],
-                        )
-                    fwd_monitor["obj"].sample_history_into(
-                        monitor_history[sample_index]
-                    )
+                    if not fwd_monitors:
+                        prepare_monitors(s)
+                    for monitor, cols, _ in fwd_monitors:
+                        monitor.sample_history_into(monitor_history[sample_index, cols])
                     monitor_times.append(
                         _sample_time_from_simulation(
                             s,
@@ -1645,7 +1473,7 @@ class TDAObjective:
             actual_time = sim_fwd.round_time()
             source_time = _adjoint_source_time(sim_fwd)
             monitor_history = monitor_history[: sample_count["count"]]
-            monitor_history = fwd_monitor["obj"].reduce_history(monitor_history)
+            monitor_history = fwd_monitors[0][0].reduce_history(monitor_history)
             full_monitor_times = np.asarray(monitor_times, dtype=float)
             if need_gradient:
                 field_histories = native_history.finish_forward(fwd_count["value"])
@@ -1656,8 +1484,7 @@ class TDAObjective:
                     for history in field_histories.values()
                 ):
                     raise RuntimeError(
-                        "forward callback count is not aligned with the Nyquist "
-                        "sampling interval"
+                        "forward callback count is not aligned with sampling_interval"
                     )
             monitor_stop = _monitor_history_stop(
                 full_monitor_times,
@@ -1667,43 +1494,39 @@ class TDAObjective:
                 monitor_history[:monitor_stop],
                 dtype=run_history_dtype,
             )
-            if self._is_regional_target:
-                monitor_history = self.objective.reshape_history(monitor_history)
-            else:
+            if len(components) > 1:
+                shaped = monitor_history.reshape(
+                    (len(monitor_history), len(components))
+                    + self._target_monitor.sample_shape
+                )
+                monitor_history = np.moveaxis(shaped, 1, -1)
+            elif self._is_regional_target:
+                monitor_history = self._target_monitor.reshape_history(monitor_history)
+            elif len(components) == 1:
                 monitor_history = monitor_history[:, 0]
             monitor_times = full_monitor_times[:monitor_stop]
             if any(indexed_source_mask):
-                offsets, source_data, weights = fwd_monitor["indexed_stencil"]
-                if offsets.shape != (len(target_positions) + 1,):
-                    raise RuntimeError(
-                        "TDAObjective indexed monitor stencil count does not "
-                        "match its target positions"
-                    )
                 adjoint_indexed_stencils = []
-                for point_index, indexed in enumerate(indexed_source_mask):
-                    if not indexed:
-                        adjoint_indexed_stencils.append(None)
-                        continue
-                    point_slice = slice(
-                        int(offsets[point_index]),
-                        int(offsets[point_index + 1]),
-                    )
-                    adjoint_indexed_stencils.append(
-                        (
-                            source_data[point_slice],
-                            weights[point_slice],
+                for _, cols, (offsets, source_data, weights) in fwd_monitors:
+                    if offsets.shape != (len(positions) + 1,):
+                        raise RuntimeError(
+                            "TDAObjective indexed monitor stencil count does not "
+                            "match its target positions"
                         )
-                    )
+                    for i, indexed in enumerate(indexed_source_mask[cols]):
+                        span = slice(int(offsets[i]), int(offsets[i + 1]))
+                        adjoint_indexed_stencils.append(
+                            (source_data[span], weights[span]) if indexed else None
+                        )
             fwd_timing = (
                 self.chunk_balancer.capture_timing(sim_fwd) if balance_enabled else None
             )
-            fwd_monitor["obj"] = None
+            fwd_monitors.clear()
             if native_history is not None:
                 native_history.release_forward(
-                    keep_material_plans=self._reuse_simulation_for_adjoint
-                    and not is_cylindrical
+                    keep_material_plans=restart_forward and not is_cylindrical
                 )
-            if not (need_gradient and self._reuse_simulation_for_adjoint):
+            if not restart_forward:
                 sim_fwd.reset_meep()
                 sim_fwd = None
             gc.collect()
@@ -1719,42 +1542,50 @@ class TDAObjective:
                 )
                 if histories_too_short:
                     raise RuntimeError(
-                        "TDAObjective gradient requires at least two field samples; "
-                        "increase t_final or decrease sampling_interval"
+                        "TDAObjective gradient requires at least two field samples. "
+                        "Increase t_final or decrease sampling_interval"
                     )
                 if monitor_history.shape[0] < 4:
                     raise RuntimeError(
                         "TDAObjective gradient requires at least four monitor samples "
-                        "for cubic adjoint-source interpolation; increase t_final"
+                        "for cubic adjoint-source interpolation. Increase t_final"
                     )
 
-                source_end_time = source_time + dt * (
-                    1.0 if _is_magnetic_component(self.objective.component) else 0.5
-                )
-                if self._is_regional_target:
-                    adjoint_sources = self.objective.adjoint_sources(
-                        adjoint_signal,
-                        monitor_times,
-                        source_end_time,
-                        source_amplitudes=(effective_adjoint_source_amplitudes),
-                        indexed_stencils=adjoint_indexed_stencils,
+                adjoint_sources = []
+                for i, component in enumerate(components):
+                    source_end_time = source_time + dt * (
+                        1.0 if mp.is_magnetic(component) else 0.5
                     )
-                else:
-                    adjoint_sources = self.objective.adjoint_sources(
-                        adjoint_signal,
-                        monitor_times,
-                        source_end_time,
-                        source_size=effective_adjoint_source_sizes[0],
-                        source_amplitude=(effective_adjoint_source_amplitudes[0]),
-                        indexed_stencil=(
-                            None
-                            if adjoint_indexed_stencils is None
-                            else adjoint_indexed_stencils[0]
-                        ),
+                    signal = (
+                        adjoint_signal[..., i]
+                        if len(components) > 1
+                        else adjoint_signal
                     )
+                    if self._is_regional_target:
+                        cols = slice(i * len(positions), (i + 1) * len(positions))
+                        sources = self._target_monitor.adjoint_sources(
+                            signal,
+                            monitor_times,
+                            source_end_time,
+                            component=component,
+                            indexed_stencils=adjoint_indexed_stencils[cols],
+                        )
+                    else:
+                        sources = self._target_monitor.adjoint_sources(
+                            signal,
+                            monitor_times,
+                            source_end_time,
+                            component=component,
+                            indexed_stencil=(
+                                None
+                                if adjoint_indexed_stencils is None
+                                else adjoint_indexed_stencils[i]
+                            ),
+                        )
+                    adjoint_sources.extend(sources)
                 del monitor_history
 
-                if self._reuse_simulation_for_adjoint:
+                if restart_forward:
                     if is_cylindrical and forward_mode != 0:
                         sim_fwd.change_m(-forward_mode)
                     sim_fwd.restart_fields()
@@ -1767,25 +1598,21 @@ class TDAObjective:
                     sim_fwd = None
                 else:
                     if is_cylindrical:
-                        sim_adj = self._simulation_spec.make(
+                        sim_adj = self._run_spec.make(
                             adjoint_sources,
                             m=-forward_mode,
                         )
                     else:
-                        sim_adj = self.sim_factory(adjoint_sources)
-                _require_no_meep_symmetries(sim_adj)
-                _prepare_native_material(sim_adj, self.design)
-                _validate_adjoint_source_amplitudes(
-                    sim_adj,
-                    effective_adjoint_source_amplitudes,
-                )
+                        sim_adj = self._run_factory(adjoint_sources)
+                _validate_meep_symmetries(sim_adj)
+                _prepare_native_material(sim_adj, self._design)
                 native_accumulator = _NativeDesignAccumulator(
-                    self.design,
+                    self._design,
                     gradient_components,
                     native_history.signatures,
                     False,
                 )
-                if self._reuse_simulation_for_adjoint and not is_cylindrical:
+                if restart_forward and not is_cylindrical:
                     native_accumulator.fields.update(
                         native_history.take_material_plans(sim_adj)
                     )
@@ -1804,7 +1631,7 @@ class TDAObjective:
                 grad_grid = native_accumulator.reduce()
                 native_accumulator.release()
                 if balance_enabled:
-                    self._simulation_spec.chunk_layout = self.chunk_balancer.rebalance(
+                    self._run_spec.chunk_layout = self.chunk_balancer.rebalance(
                         sim_adj,
                         local_extra_work_seconds=balance_timing["extra_seconds"],
                         local_wall_seconds=time.perf_counter() - balance_wall_start,
@@ -1828,8 +1655,7 @@ class TDAObjective:
                 native_accumulator.release()
             if native_history is not None:
                 native_history.release_forward()
-            if fwd_monitor is not None:
-                fwd_monitor["obj"] = None
+            fwd_monitors.clear()
             if sim_fwd is not None or sim_adj is not None:
                 gc.collect()
             try:

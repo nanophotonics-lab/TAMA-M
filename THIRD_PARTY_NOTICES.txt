@@ -1,32 +1,23 @@
 TAMA-M licensing and component provenance
 
 The tama-m Python package and tama-m-native distribution are licensed under
-the GNU General Public License, version 3 only (GPL-3.0-only). The complete
-GPL version 3 text is in LICENSE and native/meep/LICENSE, obtained without modification from:
+the GNU General Public License, version 3 or any later version (GPL-3.0-or-later).
+The complete GPL version 3 text is in LICENSE and native/LICENSE, obtained without
+modification from:
 https://www.gnu.org/licenses/gpl-3.0.txt
-
-Original TAMA source: https://github.com/nanophotonics-lab/TAMA
-Base commit: 587c3afd063cf26ca3547607d3939c91cfa78c75
-The original Meep Python implementation, shared nyquist.py and native sampler
-were provided under GPL-2.0-or-later. Those original license permissions and
-notices are preserved; these distributions exercise the option to use
-GPL version 3. The original GPL version 2 text is preserved in
-licenses/GPL-2.0-or-later.txt and native/meep/licenses/GPL-2.0-or-later.txt.
 
 External runtime dependencies retain their own licenses:
 
-- Meep: GPL-2.0-or-later; https://github.com/NanoComp/meep
+- Meep (GPL-2.0-or-later): https://github.com/NanoComp/meep
 
-This list identifies the FDTD engine dependency;
-it is not an exhaustive license inventory of other dependencies or binary
-wheel contents. Refer to each dependency's distributed license and notices.
-Meep is a separately installed dependency.
+Meep is installed separately. Other dependencies and binary wheels provide
+their own licenses and notices.
 
-The upstream-derived material and adjoint tests in tests/meep/test_upstream_*.py
-adapt Meep v1.34.0 tests and document comparisons with its material implementation,
-at commit 3e7b7fee0da4a9b91b07acd9f71d35d674396563. Meep copyright belongs to
-Massachusetts Institute of Technology; GPL-2.0-or-later notices and pinned source
-references are retained in the adapted files. The nondispersive analytic-wave
+The material and adjoint tests in tests/meep/test_upstream_*.py reference Meep
+commit 3e7b7fee0da4a9b91b07acd9f71d35d674396563. The adapted files retain
+the Massachusetts Institute of Technology copyright, GPL-2.0-or-later notices,
+and references to the Meep source. The nondispersive analytic-wave
 adaptation removes the original Lorentz response and computes new reference values.
-The adjoint ports adapt test_adjoint_solver.py and the physical gradient cases
-in test_adjoint_jax.py. Their test files document temporal and modal adaptations.
+The adjoint tests are adapted from test_adjoint_solver.py and the physical
+gradient cases in test_adjoint_jax.py. Their test files document temporal
+and modal adaptations.

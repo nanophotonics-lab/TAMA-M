@@ -26,27 +26,19 @@ def _scene(component=mp.Ez, beta=1, coordinates="2d", eps_only=False, both_on=Fa
         do_averaging=not eps_only,
         beta=beta,
     )
-    design = tm.DesignGrid(
-        grid,
-        center,
-        size,
-        shape,
-        background=low,
-        design_material=high,
-        coordinate_system="cylindrical" if cylindrical else "cartesian",
-    )
+    design = mp.Block(center=center, size=size, material=grid)
     spec = tm.SimulationSpec(
         cell_size=(
             mp.Vector3(2.6, 0, 2.4)
             if cylindrical
             else mp.Vector3(2.6, 2.4, 2 if three_d else 0)
         ),
-        dimensions=mp.CYLINDRICAL if cylindrical else 3 if three_d else 2,
+        dimensions=mp.CYLINDRICAL if cylindrical else None,
         boundary_layers=[mp.PML(0.35)],
         resolution=14,
         courant=0.25,
         eps_averaging=eps_only or both_on,
-        geometry=[mp.Block(center=center, size=size, material=grid)],
+        geometry=[design],
         sources=[
             mp.Source(
                 mp.GaussianSource(0.7, fwidth=0.5),
@@ -62,20 +54,18 @@ def _objective(kind, component, beta, eps_only=False, both_on=False):
     design, spec = _scene(component, beta, eps_only=eps_only, both_on=both_on)
     if mp.count_processors() == 2:
         spec.chunk_layout = mp.BinaryPartition(data=[(mp.X, 0.0), 0, 1])
-    target = tm.PointTarget(mp.Vector3(0.82, 0.23), component=component)
+    target = tm.FieldTarget(mp.Vector3(0.82, 0.23), component=component)
     common = dict(
         design=design,
         simulation=spec,
         t_final=24,
         dt=0.25 / 14,
-        sampling_interval=1,
         chunk_balancer=None,
     )
     if kind == "multi":
-        return tm.MultiTDAObjective(
+        return tm.BroadbandTDAObjective(
             targets=[target],
             wavelength_bands=[(1.1, 2.0)],
-            weights=[1],
             kernel_length=31,
             **common,
         )
@@ -95,6 +85,7 @@ def test_projection_keeps_material_jacobian_without_forcing_all_components(
     component = mp.Ez if components == (mp.Ez,) else mp.Hz
     design, spec = _scene(component, beta, eps_only=eps_only, both_on=both_on)
     sim = spec.make()
+    design = design_collection._as_design_grid(design, spec)
     try:
         assert sampling_grid._uses_material_jacobian(sim, design)
         assert (
@@ -143,7 +134,7 @@ def test_coupled_or_unproven_materials_keep_all_components(case, eps_only, both_
         epsilon_diag=mp.Vector3(2, 3, 4), epsilon_offdiag=mp.Vector3(0, 0.2, 0)
     )
     if case == "endpoint":
-        design.material_grid.medium2 = tensor
+        design.material.medium2 = tensor
     elif case == "kz":
         spec.k_point = mp.Vector3(0, 0, 0.2)
     elif case not in ("3d", "cylindrical", "default", "extra"):
@@ -177,20 +168,18 @@ def test_coupled_or_unproven_materials_keep_all_components(case, eps_only, both_
             ),
         ]
     sim = spec.make()
+    design = design_collection._as_design_grid(design, spec)
     if case == "default":
         sim.default_material = tensor
     elif case == "extra":
         sim.extra_materials = [tensor]
     try:
         expected = (
-            (mp.Er, mp.Ep, mp.Ez)
-            if case == "cylindrical"
-            else (mp.Ex, mp.Ey, mp.Ez)
+            (mp.Er, mp.Ep, mp.Ez) if case == "cylindrical" else (mp.Ex, mp.Ey, mp.Ez)
         )
         assert sampling_grid._requires_all_material_components(sim, design)
         assert (
-            sampling_grid._native_design_components(sim, design, (mp.Ez,))
-            == expected
+            sampling_grid._native_design_components(sim, design, (mp.Ez,)) == expected
         )
     finally:
         sim.reset_meep()
@@ -207,6 +196,7 @@ def test_eps_averaging_distinguishes_fixed_geometry_from_isotropic_grids(locatio
             mp.Vector3(2, 2), mp.Medium(), material, do_averaging=True, beta=8
         )
     sim = spec.make()
+    design = design_collection._as_design_grid(design, spec)
     if location == "default_grid":
         sim.default_material = material
     elif location == "extra_grid":
@@ -225,8 +215,7 @@ def test_eps_averaging_distinguishes_fixed_geometry_from_isotropic_grids(locatio
         )
         expected = (mp.Ex, mp.Ey, mp.Ez) if fixed_geometry else (mp.Ez,)
         assert (
-            sampling_grid._native_design_components(sim, design, (mp.Ez,))
-            == expected
+            sampling_grid._native_design_components(sim, design, (mp.Ez,)) == expected
         )
     finally:
         sim.reset_meep()
@@ -240,20 +229,17 @@ def test_multiple_isotropic_grids_keep_polarization_with_default_averaging(
     design, spec = _scene(eps_only=not do_averaging, both_on=do_averaging)
     spec.eps_averaging = eps_averaging
     low, high = mp.Medium(), mp.Medium(epsilon=3)
-    second = tm.DesignGrid(
-        mp.MaterialGrid(
+    second = mp.Block(
+        center=mp.Vector3(0.7),
+        size=mp.Vector3(0.1, 0.2),
+        material=mp.MaterialGrid(
             mp.Vector3(2, 2), low, high, do_averaging=do_averaging, beta=8
         ),
-        mp.Vector3(0.7),
-        mp.Vector3(0.1, 0.2),
-        (2, 2),
-        background=low,
-        design_material=high,
     )
-    spec.geometry.append(
-        mp.Block(center=second.center, size=second.size, material=second.material_grid)
+    spec.geometry.append(second)
+    designs = design_collection._DesignCollection(
+        design_collection._resolve_designs(None, (design, second), spec)
     )
-    designs = design_collection._DesignCollection((design, second))
     sim = spec.make()
     try:
         assert sim.eps_averaging
@@ -281,9 +267,7 @@ def test_projected_polarization_matches_full_components_and_two_step_fd(
     monkeypatch, kind, component, beta, eps_only, both_on
 ):
     mp.verbosity(0)
-    objective = _objective(
-        kind, component, beta, eps_only=eps_only, both_on=both_on
-    )
+    objective = _objective(kind, component, beta, eps_only=eps_only, both_on=both_on)
     expected = (mp.Ez,) if component == mp.Ez else (mp.Ex, mp.Ey)
     assert objective.gradient_components == expected
     rng = np.random.default_rng(7301)
@@ -298,9 +282,7 @@ def test_projected_polarization_matches_full_components_and_two_step_fd(
             forced.setattr(
                 module, "_requires_all_material_components", lambda sim, design: True
             )
-        baseline = _objective(
-            kind, component, beta, eps_only=eps_only, both_on=both_on
-        )
+        baseline = _objective(kind, component, beta, eps_only=eps_only, both_on=both_on)
         assert baseline.gradient_components == (mp.Ex, mp.Ey, mp.Ez)
         full_value, full_gradient = baseline.fom_and_grad(weights)
     np.testing.assert_allclose(value, full_value, rtol=1e-11, atol=1e-12)
@@ -344,8 +326,9 @@ def test_averaging_changes_hz_forward_and_retains_xy_coupling():
     assert not np.isclose(averaged_value, unaveraged_value, rtol=1e-4, atol=1e-12)
 
     design, spec = _scene(mp.Hz, 64, both_on=True)
-    design.material_grid.update_weights(weights)
+    design.material.update_weights(weights)
     sim = spec.make()
+    design = design_collection._as_design_grid(design, spec)
     try:
         sampling_grid._prepare_native_material(sim, design)
         assert not sim.force_all_components

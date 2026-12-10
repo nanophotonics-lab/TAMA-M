@@ -1,6 +1,4 @@
 from contextlib import contextmanager
-import os
-import tempfile
 
 import autograd.numpy as npa
 import meep as mp
@@ -12,40 +10,35 @@ from scipy.signal import convolve, freqz
 import tama_m as tm
 import tama_m.eigenmode as eigenmode_module
 import tama_m.flux as flux_module
-import tama_m.multi_tda_objective as multi_tda_module
+import tama_m.broadband_tda_objective as broadband_module
 from tama_m.objectives import _tabulated_cubic_source
 from _objective_test_helpers import (
+    restartable_spec,
     _FakeFields,
     _fake_indexed_transpose_stencil,
     _run_fake_adjoint_loop,
 )
 
 
-def _make_minimal_multi_tda(**kwargs):
+def _make_minimal_broadband(**kwargs):
     params = dict(
         update_design=lambda _: None,
         sim_factory=lambda sources=None: None,
         t_final=1.0,
-        monitor_positions=[mp.Vector3()],
-        component=mp.Ez,
+        targets=tm.FieldTarget(mp.Vector3(), mp.Ez),
         wavelength_bands=[(0.4, 0.5)],
-        weights=[1.0],
         kernel_length=9,
-        pixel_chunk=1,
-        adjoint_source_size=mp.Vector3(),
-        adjoint_source_amplitude=1.0,
         dt=0.05,
     )
     params.update(kwargs)
-    return tm.MultiTDAObjective(**params)
+    return tm.BroadbandTDAObjective(**params)
 
 
-def test_multi_tda_auto_balancer_is_default_for_direct_unset_simulation_spec():
+def test_broadband_auto_balancer_is_default_for_direct_unset_simulation_spec():
     spec = tm.SimulationSpec(
         cell_size=mp.Vector3(1.0, 1.0),
-        sources=[],
     )
-    objective = _make_minimal_multi_tda(
+    objective = _make_minimal_broadband(
         simulation=spec,
         sim_factory=None,
     )
@@ -53,12 +46,11 @@ def test_multi_tda_auto_balancer_is_default_for_direct_unset_simulation_spec():
     assert isinstance(objective.chunk_balancer, tm.AdaptiveAdjointChunkBalancer)
 
 
-def test_multi_tda_none_disables_automatic_balancing():
+def test_broadband_none_disables_automatic_balancing():
     spec = tm.SimulationSpec(
         cell_size=mp.Vector3(1.0, 1.0),
-        sources=[],
     )
-    objective = _make_minimal_multi_tda(
+    objective = _make_minimal_broadband(
         simulation=spec,
         sim_factory=None,
         chunk_balancer=None,
@@ -67,7 +59,7 @@ def test_multi_tda_none_disables_automatic_balancing():
     assert objective.chunk_balancer is None
 
 
-def test_multi_tda_auto_balancer_resolves_fresh_sources_once_per_evaluation():
+def test_broadband_auto_balancer_resolves_fresh_sources_once_per_evaluation():
     resolved = []
 
     def make_sources():
@@ -85,7 +77,7 @@ def test_multi_tda_auto_balancer_resolves_fresh_sources_once_per_evaluation():
         cell_size=mp.Vector3(1.0, 1.0),
         sources=make_sources,
     )
-    objective = _make_minimal_multi_tda(
+    objective = _make_minimal_broadband(
         simulation=spec,
         sim_factory=None,
     )
@@ -108,73 +100,115 @@ def test_multi_tda_auto_balancer_resolves_fresh_sources_once_per_evaluation():
     "t_final",
     (True, np.bool_(False), 0.0, -1.0, np.inf, -np.inf, np.nan),
 )
-def test_multi_tda_requires_positive_finite_t_final(t_final):
+def test_broadband_requires_positive_finite_t_final(t_final):
     with pytest.raises(
         ValueError,
         match="t_final must be a positive finite number",
     ):
-        _make_minimal_multi_tda(t_final=t_final)
-
-
-@pytest.mark.parametrize(
-    "weights",
-    (1.0, np.ones((1, 1)), [np.nan], [np.inf], [-np.inf]),
-)
-def test_multi_tda_requires_one_dimensional_finite_weights(weights):
-    with pytest.raises(ValueError, match="weights must"):
-        _make_minimal_multi_tda(weights=weights)
-
-
-def test_multi_tda_allows_negative_finite_weights():
-    obj = _make_minimal_multi_tda(weights=[-1.0])
-
-    assert np.array_equal(obj.weights, np.asarray([-1.0]))
+        _make_minimal_broadband(t_final=t_final)
 
 
 def _make_joint_filter_bank(**kwargs):
     params = dict(
-        monitor_positions=[
-            mp.Vector3(0.0),
-            mp.Vector3(0.1),
-            mp.Vector3(0.2),
-            mp.Vector3(0.3),
-        ],
+        targets=[tm.FieldTarget(mp.Vector3(x), mp.Ez) for x in (0.0, 0.1, 0.2, 0.3)],
         wavelength_bands=[
             (0.4, 0.5),
             (0.5, 0.6),
             (0.6, 0.7),
             (0.7, 0.8),
         ],
-        weights=np.ones(4),
         kernel_length=2001,
         dt=0.0125,
         filter_bank="power_complementary",
         transition_width=0.08,
     )
     params.update(kwargs)
-    return _make_minimal_multi_tda(**params)
+    return _make_minimal_broadband(**params)
 
 
-def test_multi_tda_explicit_independent_filter_bank_preserves_default_kernels():
-    default = _make_minimal_multi_tda()
-    explicit = _make_minimal_multi_tda(filter_bank="independent")
+@pytest.mark.parametrize(
+    "bands, options",
+    [
+        ([(0.4, 0.5)], {}),
+        ([(0.4, 0.5), (0.4, 0.5)], {}),
+        ([(0.4, 0.5), (0.6, 0.7)], {}),
+        ([(0.4, 0.6), (0.5, 0.7)], {}),
+        ([(0.4, 0.5), (0.5, 0.6)], {"kernel_length": 1}),
+        ([(0.4, 0.5), (0.5, 0.6)], {"kernel_length": 8}),
+        ([(0.4, 0.5), (0.5, 0.6)], {"kernel_window": "hann"}),
+        ([(0.4, 0.5), (0.5, 0.6)], {"kernel_window": None}),
+    ],
+)
+def test_automatic_independent_bank_matches_explicit_kernels(bands, options):
+    default = _make_minimal_broadband(wavelength_bands=bands, **options)
+    explicit = _make_minimal_broadband(
+        wavelength_bands=bands, filter_bank="independent", **options
+    )
+    assert default.filter_bank == "independent"
+    np.testing.assert_array_equal(default.kernels, explicit.kernels)
 
-    assert len(default.kernels) == len(explicit.kernels)
-    for default_kernel, explicit_kernel in zip(
-        default.kernels,
-        explicit.kernels,
-    ):
-        np.testing.assert_array_equal(default_kernel, explicit_kernel)
+
+@pytest.mark.parametrize("order", [(2, 0, 1), (1, 0, 1, 2)])
+def test_automatic_pc_bank_preserves_observation_order(order):
+    bands = ((0.4, 0.5), (0.5, 0.6), (0.6, 0.7))
+    options = dict(kernel_length=501, dt=0.05)
+    explicit = _make_minimal_broadband(
+        wavelength_bands=bands, filter_bank="power_complementary", **options
+    )
+    actual = _make_minimal_broadband(
+        wavelength_bands=[bands[i] for i in order], **options
+    )
+    assert actual.filter_bank == "power_complementary"
+    np.testing.assert_array_equal(actual.kernels, [explicit.kernels[i] for i in order])
 
 
-def test_multi_tda_rejects_unknown_filter_bank():
+@pytest.mark.parametrize(
+    "bands, expected_bank",
+    [
+        ([(0.4, 0.5)], "independent"),
+        ([(0.4, 0.5), (0.5, 0.6)], "power_complementary"),
+    ],
+)
+def test_temporal_filters_default_to_2001_taps(bands, expected_bank):
+    args = dict(
+        sim_factory=lambda sources=None: None,
+        update_design=lambda _: None,
+        t_final=1.0,
+        targets=tm.FieldTarget(mp.Vector3(), mp.Ez),
+        wavelength_bands=bands,
+        dt=0.05,
+    )
+    default = tm.BroadbandTDAObjective(**args)
+    explicit = tm.BroadbandTDAObjective(**args, kernel_length=2001)
+
+    assert default.filter_bank == expected_bank
+    assert all(kernel.size == 2001 for kernel in default.kernels)
+    np.testing.assert_array_equal(default.kernels, explicit.kernels)
+
+
+def test_automatic_pc_width_fits_a_short_kernel_and_respects_explicit_width():
+    bands = ((0.4, 0.5), (0.5, 0.6))
+    automatic = _make_minimal_broadband(wavelength_bands=bands)
+    width = (1 / 0.5 - 1 / 0.6) / 2
+    assert automatic.resolved_transition_width == pytest.approx(width)
+    explicit = _make_minimal_broadband(
+        wavelength_bands=bands,
+        filter_bank="power_complementary",
+        transition_width=width,
+    )
+    np.testing.assert_array_equal(automatic.kernels, explicit.kernels)
+    with pytest.raises(ValueError, match="transition_width"):
+        _make_minimal_broadband(wavelength_bands=bands, transition_width=0.8)
+
+
+def test_broadband_rejects_unknown_filter_bank():
     with pytest.raises(ValueError, match="filter_bank"):
-        _make_minimal_multi_tda(filter_bank="equiripple")
+        _make_minimal_broadband(filter_bank="equiripple")
 
 
 def test_power_complementary_filter_bank_requires_multiple_bands():
     with pytest.raises(ValueError, match="at least two"):
-        _make_minimal_multi_tda(filter_bank="power_complementary")
+        _make_minimal_broadband(filter_bank="power_complementary")
 
 
 @pytest.mark.parametrize(
@@ -189,19 +223,13 @@ def test_power_complementary_filter_bank_requires_ordered_contiguous_bands(
     wavelength_bands,
 ):
     with pytest.raises(ValueError, match="contiguous"):
-        _make_minimal_multi_tda(
-            monitor_positions=[mp.Vector3(), mp.Vector3(0.1)],
+        _make_minimal_broadband(
+            targets=[tm.FieldTarget(mp.Vector3(x), mp.Ez) for x in (0.0, 0.1)],
             wavelength_bands=wavelength_bands,
-            weights=[1.0, 1.0],
             kernel_length=101,
             filter_bank="power_complementary",
             transition_width=0.2,
         )
-
-
-def test_power_complementary_filter_bank_requires_unit_filter_weights():
-    with pytest.raises(ValueError, match="unit"):
-        _make_joint_filter_bank(weights=[1.0, 1.0, 0.9, 1.0])
 
 
 @pytest.mark.parametrize(
@@ -229,43 +257,36 @@ def test_power_complementary_filter_bank_initially_requires_odd_kernel_length():
 
 
 @pytest.mark.parametrize("kernel_length", (True, 1.5, 0, -1))
-def test_multi_tda_requires_positive_integer_kernel_length(kernel_length):
+def test_broadband_requires_positive_integer_kernel_length(kernel_length):
     with pytest.raises(
         ValueError,
         match="kernel_length must be a positive integer",
     ):
-        _make_minimal_multi_tda(kernel_length=kernel_length)
+        _make_minimal_broadband(kernel_length=kernel_length)
 
 
 @pytest.mark.parametrize(
     "block_size",
     (True, np.bool_(False), 0, -1, 1.5),
 )
-def test_multi_tda_requires_positive_integer_target_history_block_size(
+def test_broadband_requires_positive_integer_target_history_block_size(
     block_size,
 ):
     with pytest.raises(ValueError, match="target_history_block_size"):
-        _make_minimal_multi_tda(target_history_block_size=block_size)
+        _make_minimal_broadband(target_history_block_size=block_size)
 
 
-def test_mixed_builtin_targets_keep_legacy_target_history_path():
-    objective = _make_minimal_multi_tda(
+def test_mixed_builtin_targets_keep_full_target_history_path():
+    objective = _make_minimal_broadband(
         simulation=tm.SimulationSpec(
             cell_size=mp.Vector3(2.0, 2.0),
-            sources=[],
-            resolution=10,
         ),
         sim_factory=None,
-        monitor_positions=None,
-        component=None,
-        adjoint_source_size=None,
-        adjoint_source_amplitude=None,
         targets=(
-            tm.FieldRegionTarget((mp.Vector3(),), mp.Ez),
+            tm.FieldTarget((mp.Vector3(),), mp.Ez),
             tm.FluxTarget((mp.Vector3(0.5),), mp.Vector3(1.0)),
         ),
         wavelength_bands=((0.4, 0.5), (0.5, 0.6)),
-        weights=(1.0, 1.0),
         target_history_block_size=1,
         chunk_balancer=None,
     )
@@ -288,23 +309,18 @@ def test_mixed_builtin_targets_keep_legacy_target_history_path():
         [(-np.inf, 0.5)],
     ),
 )
-def test_multi_tda_requires_nonempty_positive_finite_ordered_wavelength_bands(
+def test_broadband_requires_nonempty_positive_finite_ordered_wavelength_bands(
     wavelength_bands,
 ):
-    kwargs = {}
-    if not wavelength_bands:
-        kwargs = {"monitor_positions": [], "weights": []}
-
     with pytest.raises(ValueError, match=r"wavelength.?band"):
-        _make_minimal_multi_tda(
+        _make_minimal_broadband(
             wavelength_bands=wavelength_bands,
-            **kwargs,
         )
 
 
 @pytest.mark.parametrize("name", ("dt", "resolution"))
 @pytest.mark.parametrize("value", (0.0, -1.0, np.nan, np.inf, -np.inf))
-def test_multi_tda_requires_positive_finite_time_grid_inputs(name, value):
+def test_broadband_requires_positive_finite_time_grid_inputs(name, value):
     kwargs = {name: value}
     if name == "resolution":
         kwargs["dt"] = None
@@ -313,23 +329,22 @@ def test_multi_tda_requires_positive_finite_time_grid_inputs(name, value):
         ValueError,
         match=rf"{name} must be a positive finite number",
     ):
-        _make_minimal_multi_tda(**kwargs)
+        _make_minimal_broadband(**kwargs)
 
 
 @pytest.mark.parametrize("beta", (np.nan, np.inf, -np.inf))
-def test_multi_tda_requires_finite_kernel_kaiser_beta(beta):
+def test_broadband_requires_finite_kernel_kaiser_beta(beta):
     with pytest.raises(ValueError, match=r"(?i)beta.*finite"):
-        _make_minimal_multi_tda(
+        _make_minimal_broadband(
             kernel_window="kaiser",
             kernel_window_params={"beta": beta},
         )
 
 
 def test_distributed_target_transform_preserves_serial_exception():
-    obj = _make_minimal_multi_tda(
+    obj = _make_minimal_broadband(
         wavelength_bands=[(0.4, 0.5), (0.5, 0.6)],
-        monitor_positions=[mp.Vector3(), mp.Vector3(0.1)],
-        weights=[1.0, 1.0],
+        targets=[tm.FieldTarget(mp.Vector3(x), mp.Ez) for x in (0.0, 0.1)],
     )
     assert not obj._uses_deduplicated_monitors
     signals = np.zeros((3, 2))
@@ -343,117 +358,23 @@ def test_distributed_target_transform_preserves_serial_exception():
         obj._distributed_target_transform(signals, transform)
 
 
-def test_multi_tda_requires_fom_for_manual_adjoint_signal():
-    with pytest.raises(ValueError, match="adjoint_signal_fn requires fom_fn"):
-        _make_minimal_multi_tda(
-            adjoint_signal_fn=lambda history, dt: np.ones_like(history),
-        )
-
-
-def test_multi_tda_rejects_manual_adjoint_signal_assigned_after_default_fom():
-    obj = _make_minimal_multi_tda(design=_make_design())
-    obj.adjoint_signal_fn = lambda history, dt: np.ones_like(history)
-
-    with pytest.raises(ValueError, match="adjoint_signal_fn requires fom_fn"):
-        obj.evaluate(np.zeros(1), need_gradient=True)
-
-
-def test_multi_tda_validates_per_band_callback_sequences():
-    callback = lambda history, dt: np.sum(np.abs(history) ** 2) * dt
-
-    with pytest.raises(ValueError, match="fom_fn.*wavelength bands"):
-        _make_minimal_multi_tda(
-            wavelength_bands=[(0.4, 0.5), (0.5, 0.6)],
-            monitor_positions=[mp.Vector3(), mp.Vector3(0.1)],
-            weights=[1.0, 1.0],
-            fom_fn=(callback,),
-        )
-
-    with pytest.raises(TypeError, match="fom_fn.*callable"):
-        _make_minimal_multi_tda(fom_fn=(object(),))
-
-    with pytest.raises(ValueError, match="band 1.*requires fom_fn"):
-        _make_minimal_multi_tda(
-            wavelength_bands=[(0.4, 0.5), (0.5, 0.6)],
-            monitor_positions=[mp.Vector3(), mp.Vector3(0.1)],
-            weights=[1.0, 1.0],
-            fom_fn=(callback, None),
-            adjoint_signal_fn=(None, lambda history, dt: history),
-        )
-
-    obj = _make_minimal_multi_tda(
-        wavelength_bands=[(0.4, 0.5), (0.5, 0.6)],
-        monitor_positions=[mp.Vector3(), mp.Vector3(0.1)],
-        weights=[1.0, 1.0],
-    )
-    obj.fom_fn = (callback, None)
-    history = np.ones((4, 1), dtype=np.complex128)
-    custom_value, _ = obj._band_fom_value_and_adjoint_signal(
-        history,
-        0,
-        need_gradient=False,
-    )
-    default_value, _ = obj._band_fom_value_and_adjoint_signal(
-        history,
-        1,
-        need_gradient=False,
-    )
-    assert custom_value == pytest.approx(4 * obj.dt)
-    assert default_value == pytest.approx(2 * obj.dt)
-
-    obj.fom_fn = (callback,)
-    with pytest.raises(ValueError, match="fom_fn.*wavelength bands"):
-        obj.evaluate(np.zeros(1), need_gradient=False)
-
-    obj = _make_minimal_multi_tda(
-        design=_make_design(),
-        wavelength_bands=[(0.4, 0.5), (0.5, 0.6)],
-        monitor_positions=[mp.Vector3(), mp.Vector3(0.1)],
-        weights=[1.0, 1.0],
-    )
-    obj.fom_fn = (callback, None)
-    obj.adjoint_signal_fn = (None, lambda history, dt: history)
-    with pytest.raises(ValueError, match="band 1.*requires fom_fn"):
-        obj.evaluate(np.zeros(1), need_gradient=True)
-
-
-def test_multi_tda_rejects_rank_inconsistent_custom_callback_state(
+def test_broadband_rejects_rank_inconsistent_custom_callback_state(
     monkeypatch,
 ):
-    reductions = iter((0, 1))
-    monkeypatch.setattr(multi_tda_module.mp, "count_processors", lambda: 2)
+    reductions = iter((1,))
+    monkeypatch.setattr(broadband_module.mp, "count_processors", lambda: 2)
     monkeypatch.setattr(
-        multi_tda_module.mp,
+        broadband_module.mp,
         "sum_to_all",
         lambda value: next(reductions),
     )
-    obj = _make_minimal_multi_tda()
+    obj = _make_minimal_broadband()
 
     with pytest.raises(RuntimeError, match="configured consistently"):
-        obj._validate_runtime_band_callbacks(validate_pairs=False)
+        obj.evaluate(None, need_gradient=False)
 
 
-def test_multi_tda_rejects_rank_inconsistent_adjoint_callback_state(
-    monkeypatch,
-):
-    callback = lambda history, dt: np.sum(np.abs(history) ** 2) * dt
-    reductions = iter((0, 2, 1))
-    monkeypatch.setattr(multi_tda_module.mp, "count_processors", lambda: 2)
-    monkeypatch.setattr(
-        multi_tda_module.mp,
-        "sum_to_all",
-        lambda value: next(reductions),
-    )
-    obj = _make_minimal_multi_tda(fom_fn=callback)
-
-    with pytest.raises(
-        RuntimeError,
-        match="adjoint_signal_fn.*each band",
-    ):
-        obj._validate_runtime_band_callbacks(validate_pairs=False)
-
-
-def test_multi_tda_objective_rejects_unsupported_symmetries_before_forward_run():
+def test_broadband_tda_objective_rejects_unsupported_symmetries_before_forward_run():
     class SymmetricSimulation:
         symmetries = [object()]
 
@@ -468,7 +389,7 @@ def test_multi_tda_objective_rejects_unsupported_symmetries_before_forward_run()
             self.reset_called = True
 
     simulation = SymmetricSimulation()
-    objective = _make_minimal_multi_tda(
+    objective = _make_minimal_broadband(
         sim_factory=lambda sources=None: simulation,
     )
 
@@ -479,19 +400,19 @@ def test_multi_tda_objective_rejects_unsupported_symmetries_before_forward_run()
     assert simulation.reset_called
 
 
-def test_multi_tda_objective_rejects_unsupported_symmetries_before_adjoint_run():
+def test_broadband_tda_objective_rejects_unsupported_symmetries_before_adjoint_run():
     forward = _FakeSimulation(0.05, 8)
     adjoint = _FakeSimulation(0.05, 8)
     adjoint.symmetries = [object()]
     simulations = iter((forward, adjoint))
-    objective = _make_native_multi_tda(
+    objective = _make_native_broadband(
         sim_factory=lambda sources=None: next(simulations),
         dt=0.05,
     )
 
     with _fake_native_path():
         with pytest.raises(ValueError, match="supports only mp.Mirror"):
-            objective.evaluate(np.zeros(1), need_gradient=True)
+            objective.evaluate(np.zeros(1))
 
     assert forward.events.count("run") == 1
     assert "run" not in adjoint.events
@@ -501,13 +422,9 @@ def test_multi_tda_objective_rejects_unsupported_symmetries_before_adjoint_run()
 def _make_design(shape=(1, 1)):
     air = mp.Medium(epsilon=1.0)
     dielectric = mp.Medium(epsilon=4.0)
-    return tm.DesignGrid(
-        material_grid=mp.MaterialGrid(mp.Vector3(*shape), air, dielectric),
-        center=mp.Vector3(),
+    return mp.Block(
         size=mp.Vector3(*shape),
-        shape=shape,
-        background=air,
-        design_material=dielectric,
+        material=mp.MaterialGrid(mp.Vector3(*shape), air, dielectric),
     )
 
 
@@ -515,40 +432,40 @@ def _make_cylindrical_design(shape=(1, 1)):
     air = mp.Medium(epsilon=1.0)
     dielectric = mp.Medium(epsilon=4.0)
     nr, nz = shape
-    return tm.DesignGrid(
-        material_grid=mp.MaterialGrid(
+    return mp.Block(
+        center=mp.Vector3(0.5 * nr, 0, 0),
+        size=mp.Vector3(nr, 0, nz),
+        material=mp.MaterialGrid(
             mp.Vector3(nr, 1, nz),
             air,
             dielectric,
         ),
-        center=mp.Vector3(0.5 * nr, 0, 0),
-        size=mp.Vector3(nr, 0, nz),
-        shape=shape,
-        background=air,
-        design_material=dielectric,
-        coordinate_system="cylindrical",
     )
 
 
-def _make_native_multi_tda(*, shape=(1, 1), **kwargs):
+def _make_native_broadband(*, shape=(1, 1), **kwargs):
     design = kwargs.pop("design", None)
     if design is None:
         design = _make_design(shape)
-    return _make_minimal_multi_tda(design=design, **kwargs)
+    return _make_minimal_broadband(design=design, **kwargs)
 
 
-def test_distributed_band_transform_requires_native_reduction(
+def test_distributed_target_transform_requires_native_reduction(
     monkeypatch,
 ):
-    monkeypatch.setattr(multi_tda_module.mp, "count_processors", lambda: 2)
-    monkeypatch.setattr(multi_tda_module.mp, "my_rank", lambda: 0)
+    obj = _make_minimal_broadband(
+        wavelength_bands=[(0.4, 0.5), (0.5, 0.6), (0.6, 0.7)],
+        targets=[tm.FieldTarget(mp.Vector3(x), mp.Ez) for x in (0.0, 0.1, 0.2)],
+    )
+    monkeypatch.setattr(broadband_module.mp, "count_processors", lambda: 2)
+    monkeypatch.setattr(broadband_module.mp, "my_rank", lambda: 0)
     monkeypatch.setattr(
-        multi_tda_module.FastFieldGrid,
+        broadband_module.FastFieldGrid,
         "reduce",
         lambda status: status,
     )
     monkeypatch.setattr(
-        multi_tda_module.FastFieldGrid,
+        broadband_module.FastFieldGrid,
         "reduce_real_inplace",
         lambda local: local + np.array([[0, 2, 0], [0, 2, 0]], dtype=np.float64),
     )
@@ -557,9 +474,9 @@ def test_distributed_band_transform_requires_native_reduction(
 
     def transform(band_index):
         transformed_bands.append(band_index)
-        return np.full(2, band_index + 1, dtype=np.complex128)
+        return np.full((2, 1), band_index + 1, dtype=np.complex128)
 
-    result = tm.MultiTDAObjective._distributed_band_transform(
+    result = obj._distributed_target_transform(
         signals,
         transform,
     )
@@ -571,27 +488,14 @@ def test_distributed_band_transform_requires_native_reduction(
     )
 
 
-def test_distributed_band_transform_preserves_serial_exception():
-    signals = np.zeros((2, 1))
-
-    def transform(band_index):
-        raise ValueError("intentional band transform failure")
-
-    with pytest.raises(ValueError, match="intentional band transform failure"):
-        tm.MultiTDAObjective._distributed_band_transform(
-            signals,
-            transform,
-        )
-
-
-def test_multi_tda_objective_accepts_numpy_kernel_window_options():
-    rectangular = _make_minimal_multi_tda(kernel_window="rectangular")
-    hamming = _make_minimal_multi_tda(kernel_window="hamming")
-    kaiser_4 = _make_minimal_multi_tda(
+def test_broadband_tda_objective_accepts_numpy_kernel_window_options():
+    rectangular = _make_minimal_broadband(kernel_window="rectangular")
+    hamming = _make_minimal_broadband(kernel_window="hamming")
+    kaiser_4 = _make_minimal_broadband(
         kernel_window="kaiser",
         kernel_window_params={"beta": 4.0},
     )
-    kaiser_8 = _make_minimal_multi_tda(
+    kaiser_8 = _make_minimal_broadband(
         kernel_window="kaiser",
         kernel_window_params={"beta": 8.0},
     )
@@ -668,7 +572,6 @@ def test_power_complementary_filter_transpose_satisfies_bilinear_identity(
     filtered = obj.filter_monitor_signals(signals)
     pulled_back = obj._filter_transpose_adjoint_signals(
         filtered_covectors,
-        np.ones(4),
     )
 
     assert np.real(np.sum(filtered_covectors * filtered)) == pytest.approx(
@@ -688,37 +591,27 @@ def test_power_complementary_smooth_min_matches_directional_finite_difference(
     def smooth_min(values):
         return -npa.log(npa.sum(npa.exp(-beta * values))) / beta
 
-    obj = _make_joint_filter_bank(scalarization_fn=smooth_min)
+    def filtered_power(bands, dt):
+        return smooth_min(
+            npa.stack([0.5 * dt * npa.sum(npa.abs(band) ** 2) for band in bands])
+        )
+
+    obj = _make_joint_filter_bank(objective=filtered_power)
     signals = rng.standard_normal((257, 4))
     direction = rng.standard_normal(signals.shape)
     if complex_signals:
         signals = signals + 1j * rng.standard_normal(signals.shape)
         direction = direction + 1j * rng.standard_normal(direction.shape)
 
-    filtered = obj.filter_monitor_signals(signals)
-    band_objectives, filtered_adjoint_signals = (
-        obj._band_fom_values_and_adjoint_signals(
-            filtered,
-            need_gradient=True,
-        )
-    )
-    _, band_coeffs, _ = obj._evaluate_scalarization(
-        band_objectives,
-        need_gradient=True,
-    )
-    monitor_adjoint_signals = obj._filter_transpose_adjoint_signals(
-        filtered_adjoint_signals,
-        band_coeffs,
-    )
+    filtered_signals = obj.filter_monitor_signals(signals)
+    parts = [filtered_signals[:, s] for s in obj._target_slices]
+    _, covectors, _ = obj._joint_observation_pullbacks(parts, False, (), True)
+    monitor_adjoint_signals = obj._filter_transpose_adjoint_signals(covectors)
     adjoint_derivative = obj.dt * np.real(np.sum(monitor_adjoint_signals * direction))
 
     def objective(values):
         filtered_values = obj.filter_monitor_signals(values)
-        values_by_band = obj._band_fom_values_and_adjoint_signals(
-            filtered_values,
-            need_gradient=False,
-        )[0]
-        return float(smooth_min(values_by_band))
+        return filtered_power(filtered_values.T, obj.dt)
 
     step = 1.0e-6
     finite_difference = (
@@ -732,29 +625,14 @@ def test_power_complementary_smooth_min_matches_directional_finite_difference(
     )
 
 
-def test_multi_tda_objective_preserves_complex_adjoint_source_amplitude():
-    amplitude = 0.6 - 0.8j
-
-    obj = _make_minimal_multi_tda(
-        adjoint_source_amplitude=amplitude,
-    )
-
-    assert obj.adjoint_source_amplitude == amplitude
-
-
-def test_multi_tda_objective_exports_and_filters_signals():
-    obj = tm.MultiTDAObjective(
+def test_broadband_tda_objective_exports_and_filters_signals():
+    obj = tm.BroadbandTDAObjective(
         update_design=lambda _: None,
         sim_factory=lambda sources=None: None,
         t_final=1.0,
-        monitor_positions=[mp.Vector3()],
-        component=mp.Ez,
+        targets=tm.FieldTarget(mp.Vector3(), mp.Ez),
         wavelength_bands=[(0.4, 0.5)],
-        weights=[1.0],
         kernel_length=9,
-        pixel_chunk=1,
-        adjoint_source_size=mp.Vector3(),
-        adjoint_source_amplitude=1.0,
         dt=0.05,
     )
 
@@ -789,7 +667,7 @@ def test_temporal_fft_convolution_matches_direct_linear_convolution(
         )
         * dt
     )
-    actual = multi_tda_module.temporal_convolve_signal(signal, kernel, dt)
+    actual = broadband_module.temporal_convolve_signal(signal, kernel, dt)
 
     assert np.allclose(actual, expected, rtol=2.0e-12, atol=2.0e-12)
 
@@ -805,7 +683,7 @@ def test_temporal_fft_convolution_matches_direct_linear_convolution(
         )
         * dt
     )
-    actual_transpose = multi_tda_module.temporal_convolve_signal_transpose(
+    actual_transpose = broadband_module.temporal_convolve_signal_transpose(
         cotangent,
         kernel,
         dt,
@@ -831,14 +709,14 @@ def test_temporal_fft_convolution_matches_direct_linear_convolution(
 )
 def test_temporal_convolution_promotes_nonfloating_signal(signal, kernel):
     expected = np.convolve(signal.astype(float), kernel, "full")
-    actual = multi_tda_module.temporal_convolve_signal(signal, kernel, 1.0)
+    actual = broadband_module.temporal_convolve_signal(signal, kernel, 1.0)
 
     assert actual.dtype == np.float64
     np.testing.assert_allclose(actual, expected, rtol=2e-12, atol=2e-12)
 
     cotangent = np.arange(expected.size).astype(signal.dtype)
     expected_transpose = np.convolve(cotangent.astype(float), kernel[::-1], "valid")
-    actual_transpose = multi_tda_module.temporal_convolve_signal_transpose(
+    actual_transpose = broadband_module.temporal_convolve_signal_transpose(
         cotangent,
         kernel,
         1.0,
@@ -858,12 +736,12 @@ def test_complex_band_adjoint_signal_matches_directional_finite_difference():
     dt = 0.075
 
     def objective(values):
-        filtered = multi_tda_module.temporal_convolve_signal(values, kernel, dt)
+        filtered = broadband_module.temporal_convolve_signal(values, kernel, dt)
         return 0.5 * np.sum(np.abs(filtered) ** 2) * dt
 
-    filtered = multi_tda_module.temporal_convolve_signal(signal, kernel, dt)
+    filtered = broadband_module.temporal_convolve_signal(signal, kernel, dt)
     adjoint_signal = np.conjugate(
-        multi_tda_module.temporal_convolve_signal_transpose(
+        broadband_module.temporal_convolve_signal_transpose(
             filtered,
             kernel,
             dt,
@@ -907,21 +785,19 @@ def test_custom_band_fom_and_scalarization_match_directional_finite_difference(
     def scalarization_fn(band_objectives):
         return band_objectives[0] + 0.7 * band_objectives[1] ** 2
 
-    obj = _make_minimal_multi_tda(
-        monitor_positions=[mp.Vector3(), mp.Vector3(0.1)],
+    obj = _make_minimal_broadband(
+        targets=[tm.FieldTarget(mp.Vector3(x), mp.Ez) for x in (0.0, 0.1)],
         wavelength_bands=[(0.4, 0.5), (0.5, 0.6)],
-        weights=[1.0, 1.0],
-        fom_fn=fom_fn,
-        scalarization_fn=scalarization_fn,
+        objective=lambda bands, dt: scalarization_fn([fom_fn(b, dt) for b in bands]),
         dt=dt,
         kernel_length=kernel_length,
     )
-    obj.weighted_kernels = kernels
+    obj.kernels = kernels
 
     def filtered(values):
         return np.column_stack(
             [
-                multi_tda_module.temporal_convolve_signal(
+                broadband_module.temporal_convolve_signal(
                     values[:, band_index],
                     kernels[band_index],
                     dt,
@@ -931,20 +807,9 @@ def test_custom_band_fom_and_scalarization_match_directional_finite_difference(
         )
 
     filtered_signals = filtered(signals)
-    band_objectives, filtered_adjoint_signals = (
-        obj._band_fom_values_and_adjoint_signals(
-            filtered_signals,
-            need_gradient=True,
-        )
-    )
-    _, band_coeffs, _ = obj._evaluate_scalarization(
-        band_objectives,
-        need_gradient=True,
-    )
-    monitor_adjoint_signals = obj._filter_transpose_adjoint_signals(
-        filtered_adjoint_signals,
-        band_coeffs,
-    )
+    parts = [filtered_signals[:, s] for s in obj._target_slices]
+    _, covectors, _ = obj._joint_observation_pullbacks(parts, False, (), True)
+    monitor_adjoint_signals = obj._filter_transpose_adjoint_signals(covectors)
     adjoint_derivative = dt * np.real(np.sum(monitor_adjoint_signals * direction))
 
     def objective(values):
@@ -987,26 +852,20 @@ def test_mixed_custom_and_default_band_foms_match_directional_finite_difference(
     def first_fom(history, sample_dt):
         return sample_dt * npa.sum(npa.abs(history) ** 4)
 
-    def first_adjoint(history, sample_dt):
-        return 4.0 * np.abs(history) ** 2 * np.conjugate(history)
-
-    fom_fns = (first_fom, None)
-    obj = _make_minimal_multi_tda(
-        monitor_positions=[mp.Vector3(), mp.Vector3(0.1)],
+    obj = _make_minimal_broadband(
+        targets=[tm.FieldTarget(mp.Vector3(x), mp.Ez) for x in (0.0, 0.1)],
         wavelength_bands=[(0.4, 0.5), (0.5, 0.6)],
-        weights=[1.0, 1.0],
-        fom_fn=fom_fns,
-        adjoint_signal_fn=(first_adjoint, None),
-        scalarization_fn=lambda values: values[0] + 0.4 * values[1],
+        objective=lambda bands, dt: first_fom(bands[0], dt)
+        + 0.2 * dt * npa.sum(npa.abs(bands[1]) ** 2),
         dt=dt,
         kernel_length=kernel_length,
     )
-    obj.weighted_kernels = list(kernels)
+    obj.kernels = list(kernels)
 
     def filtered(values):
         return np.column_stack(
             [
-                multi_tda_module.temporal_convolve_signal(
+                broadband_module.temporal_convolve_signal(
                     values[:, band_index],
                     kernels[band_index],
                     dt,
@@ -1016,20 +875,9 @@ def test_mixed_custom_and_default_band_foms_match_directional_finite_difference(
         )
 
     filtered_signals = filtered(signals)
-    band_objectives, filtered_adjoint_signals = (
-        obj._band_fom_values_and_adjoint_signals(
-            filtered_signals,
-            need_gradient=True,
-        )
-    )
-    _, band_coeffs, _ = obj._evaluate_scalarization(
-        band_objectives,
-        need_gradient=True,
-    )
-    monitor_adjoint_signals = obj._filter_transpose_adjoint_signals(
-        filtered_adjoint_signals,
-        band_coeffs,
-    )
+    parts = [filtered_signals[:, s] for s in obj._target_slices]
+    _, covectors, _ = obj._joint_observation_pullbacks(parts, False, (), True)
+    monitor_adjoint_signals = obj._filter_transpose_adjoint_signals(covectors)
     adjoint_derivative = dt * np.real(np.sum(monitor_adjoint_signals * direction))
 
     def objective(values):
@@ -1055,7 +903,7 @@ def test_mixed_custom_and_default_band_foms_match_directional_finite_difference(
     )
 
 
-def test_multi_tda_flux_filter_pullback_matches_directional_finite_difference():
+def test_broadband_flux_filter_pullback_matches_directional_finite_difference():
     rng = np.random.default_rng(20260730)
     dt = 0.075
     target = tm.FluxTarget(
@@ -1063,21 +911,18 @@ def test_multi_tda_flux_filter_pullback_matches_directional_finite_difference():
         normal=mp.Vector3(-1.0),
         spatial_weights=(0.7, 1.3),
     )
-    obj = tm.MultiTDAObjective(
+    obj = tm.BroadbandTDAObjective(
         update_design=lambda _: None,
         sim_factory=lambda sources=None: None,
         targets=[target],
         t_final=1.0,
         wavelength_bands=[(0.4, 0.5)],
-        weights=[1.0],
         kernel_length=5,
-        pixel_chunk=1,
         dt=dt,
     )
     kernel = np.array([0.2, -0.4, 0.7, 0.1])
     obj.kernel_length = kernel.size
     obj.kernels = [kernel]
-    obj.weighted_kernels = [kernel]
     signals = rng.standard_normal(
         (23, len(obj._flat_target_positions))
     ) + 1j * rng.standard_normal((23, len(obj._flat_target_positions)))
@@ -1092,7 +937,6 @@ def test_multi_tda_flux_filter_pullback_matches_directional_finite_difference():
     )
     monitor_covectors = obj._filter_transpose_adjoint_signals(
         filtered_covectors,
-        np.ones(1),
     )
     adjoint_derivative = dt * np.real(np.sum(monitor_covectors * direction))
 
@@ -1118,68 +962,21 @@ def test_multi_tda_flux_filter_pullback_matches_directional_finite_difference():
     )
 
 
-def test_scalar_scalarization_derives_band_coefficients():
-    beta = 2.4
-    band_objectives = np.array([0.17, 0.63, -0.21])
-
-    def scalarization_fn(values):
-        return npa.log(npa.sum(npa.exp(beta * values))) / beta
-
-    obj = _make_minimal_multi_tda(scalarization_fn=scalarization_fn)
-    total_fom, band_coeffs, info = obj._evaluate_scalarization(
-        band_objectives,
-        need_gradient=True,
-    )
-
-    exponentials = np.exp(beta * band_objectives)
-    expected_coeffs = exponentials / np.sum(exponentials)
-    assert np.allclose(
-        total_fom,
-        np.log(np.sum(exponentials)) / beta,
-        rtol=1.0e-12,
-        atol=1.0e-12,
-    )
-    assert np.allclose(
-        band_coeffs,
-        expected_coeffs,
-        rtol=1.0e-12,
-        atol=1.0e-12,
-    )
-    assert info is None
+def test_joint_objective_requires_a_callable_and_a_scalar():
+    with pytest.raises(TypeError, match="callable"):
+        _make_minimal_broadband(objective=object())
+    obj = _make_minimal_broadband(objective=lambda bands, dt: bands[0][:1])
+    for need_gradient in (False, True):
+        with pytest.raises(ValueError, match="scalar"):
+            obj._joint_observation_pullbacks(
+                [np.ones((4, 1))], False, (), need_gradient
+            )
 
 
-def test_scalar_scalarization_gradient_reports_autograd_requirement():
-    def scalarization_fn(values):
-        return float(np.sum(np.exp(values)))
-
-    obj = _make_minimal_multi_tda(scalarization_fn=scalarization_fn)
-    with pytest.raises(TypeError, match="autograd.numpy"):
-        obj._evaluate_scalarization(
-            np.array([0.2, 0.4]),
-            need_gradient=True,
-        )
-
-
-def test_scalarization_rejects_non_scalar_automatic_result():
-    obj = _make_minimal_multi_tda(
-        scalarization_fn=lambda values: values,
-    )
-    with pytest.raises(ValueError, match="must return a scalar"):
-        obj._evaluate_scalarization(
-            np.array([0.2, 0.4]),
-            need_gradient=False,
-        )
-
-
-@pytest.mark.parametrize(
-    "source_factory",
-    [_tabulated_cubic_source, multi_tda_module._tabulated_cubic_source],
-    ids=["shared", "multi"],
-)
-def test_native_tabulated_cubic_matches_legacy_interp1d(source_factory):
+def test_native_tabulated_cubic_matches_interp1d():
     times = np.linspace(0.07, 0.37, 9)
     values = np.exp(1j * (0.4 * times + 0.2 * times**2))
-    native_source = source_factory(times, values)
+    native_source = _tabulated_cubic_source(times, values)
     reference = spi.interp1d(
         times,
         values,
@@ -1195,32 +992,30 @@ def test_native_tabulated_cubic_matches_legacy_interp1d(source_factory):
     assert native_source(times[-1] + 0.01) == 0j
 
     native_custom_source = mp.CustomSource(src_func=native_source)
-    legacy_custom_source = mp.CustomSource(
-        src_func=lambda time: complex(reference(time))
-    )
+    scipy_source = mp.CustomSource(src_func=lambda time: complex(reference(time)))
     native_currents = np.asarray(
         [native_custom_source.swigobj.current(time, 0.01) for time in query]
     )
-    legacy_currents = np.asarray(
-        [legacy_custom_source.swigobj.current(time, 0.01) for time in query]
+    scipy_currents = np.asarray(
+        [scipy_source.swigobj.current(time, 0.01) for time in query]
     )
-    assert np.allclose(native_currents, legacy_currents, rtol=2.0e-14, atol=2.0e-14)
+    assert np.allclose(native_currents, scipy_currents, rtol=2.0e-14, atol=2.0e-14)
 
 
-def test_multi_tda_objective_validates_sampling_interval():
-    assert _make_minimal_multi_tda().sampling_interval == 1
-    assert _make_minimal_multi_tda(sampling_interval=2).sampling_interval == 2
+def test_broadband_tda_objective_validates_sampling_interval():
+    assert _make_minimal_broadband().sampling_interval == 1
+    assert _make_minimal_broadband(sampling_interval=2).sampling_interval == 2
 
     for invalid_interval in (0, -1, 1.5, True):
         try:
-            _make_minimal_multi_tda(sampling_interval=invalid_interval)
+            _make_minimal_broadband(sampling_interval=invalid_interval)
         except ValueError as exc:
             assert "sampling_interval" in str(exc)
         else:
             raise AssertionError("expected ValueError for invalid sampling_interval")
 
     try:
-        _make_minimal_multi_tda(
+        _make_minimal_broadband(
             sampling_interval=2,
             max_frequency=1.0,
         )
@@ -1229,7 +1024,7 @@ def test_multi_tda_objective_validates_sampling_interval():
     else:
         raise AssertionError("expected conflicting sampling configuration error")
 
-    configured = _make_minimal_multi_tda(
+    configured = _make_minimal_broadband(
         reconstruction_window="kaiser",
         reconstruction_window_params={"beta": 4.0},
         reconstruction_half_width=12,
@@ -1239,7 +1034,7 @@ def test_multi_tda_objective_validates_sampling_interval():
     assert configured.reconstruction_half_width == 12
 
     try:
-        _make_minimal_multi_tda(reconstruction_half_width=0)
+        _make_minimal_broadband(reconstruction_half_width=0)
     except ValueError as exc:
         assert "reconstruction_half_width" in str(exc)
     else:
@@ -1253,7 +1048,7 @@ def test_multi_tda_objective_validates_sampling_interval():
         ([(0.5, 0.6), (0.25, 0.3)], 3.99),
     ),
 )
-def test_multi_tda_max_frequency_must_cover_band_upper_edges(
+def test_broadband_max_frequency_must_cover_band_upper_edges(
     wavelength_bands,
     max_frequency,
 ):
@@ -1262,24 +1057,23 @@ def test_multi_tda_max_frequency_must_cover_band_upper_edges(
     ]
 
     with pytest.raises(ValueError, match="highest wavelength-band frequency"):
-        _make_minimal_multi_tda(
-            monitor_positions=monitor_positions,
+        _make_minimal_broadband(
+            targets=[tm.FieldTarget(p, mp.Ez) for p in monitor_positions],
             wavelength_bands=wavelength_bands,
-            weights=np.ones(len(wavelength_bands)),
             max_frequency=max_frequency,
         )
 
 
-def test_multi_tda_max_frequency_allows_exact_band_upper_edge():
-    obj = _make_minimal_multi_tda(max_frequency=2.5)
+def test_broadband_max_frequency_allows_exact_band_upper_edge():
+    obj = _make_minimal_broadband(max_frequency=2.5)
 
     assert obj.max_frequency == 2.5
 
 
-def test_multi_tda_max_frequency_preserves_iterable_bands():
+def test_broadband_max_frequency_preserves_iterable_bands():
     wavelength_bands = (band for band in [(0.4, 0.5)])
 
-    obj = _make_minimal_multi_tda(
+    obj = _make_minimal_broadband(
         wavelength_bands=wavelength_bands,
         max_frequency=2.5,
     )
@@ -1304,17 +1098,16 @@ def test_bandpass_kernel_rejects_invalid_or_aliased_time_grid(kwargs):
     parameters.update(kwargs)
 
     with pytest.raises(ValueError):
-        multi_tda_module.bandpass_kernel(**parameters)
+        broadband_module.bandpass_kernel(**parameters)
 
 
-def test_multi_tda_time_grid_reconfiguration_is_transactional():
-    obj = _make_minimal_multi_tda(dt=0.05)
+def test_broadband_time_grid_reconfiguration_is_transactional():
+    obj = _make_minimal_broadband(dt=0.05)
     original = (
         obj.dt,
         obj.filter_time,
         obj.run_time,
         tuple(np.array(kernel, copy=True) for kernel in obj.kernels),
-        tuple(np.array(kernel, copy=True) for kernel in obj.weighted_kernels),
     )
 
     with pytest.raises(ValueError, match="Nyquist"):
@@ -1323,13 +1116,11 @@ def test_multi_tda_time_grid_reconfiguration_is_transactional():
     assert (obj.dt, obj.filter_time, obj.run_time) == original[:3]
     for actual, expected in zip(obj.kernels, original[3]):
         np.testing.assert_array_equal(actual, expected)
-    for actual, expected in zip(obj.weighted_kernels, original[4]):
-        np.testing.assert_array_equal(actual, expected)
 
 
-def test_multi_tda_validates_band_nyquist_against_runtime_time_step():
+def test_broadband_validates_band_nyquist_against_runtime_time_step():
     simulation = _FakeSimulation(0.25, 8)
-    obj = _make_minimal_multi_tda(
+    obj = _make_minimal_broadband(
         sim_factory=lambda sources=None: simulation,
         dt=None,
         resolution=10,
@@ -1341,14 +1132,14 @@ def test_multi_tda_validates_band_nyquist_against_runtime_time_step():
     assert "run" not in simulation.events
 
 
-def test_multi_tda_objective_requires_design_only_for_gradients(monkeypatch):
+def test_broadband_tda_objective_requires_design_only_for_gradients(monkeypatch):
     monkeypatch.setattr(
-        multi_tda_module,
+        broadband_module,
         "FastPointMonitor",
         _NativePathPointMonitor,
     )
     update_calls = []
-    obj = _make_minimal_multi_tda(
+    obj = _make_minimal_broadband(
         update_design=lambda x: update_calls.append(np.array(x, copy=True)),
         sim_factory=lambda sources=None: _FakeSimulation(0.05, 48),
     )
@@ -1357,8 +1148,8 @@ def test_multi_tda_objective_requires_design_only_for_gradients(monkeypatch):
     assert gradient is None
     assert len(update_calls) == 1
 
-    with np.testing.assert_raises_regex(ValueError, "requires design=DesignGrid"):
-        obj.evaluate(np.array([0.25]), need_gradient=True)
+    with np.testing.assert_raises_regex(ValueError, "requires a design region"):
+        obj.evaluate(np.array([0.25]))
     assert len(update_calls) == 1
 
 
@@ -1447,6 +1238,9 @@ class _FakeSimulationSpec:
         self.resolution = 10
         self.chunk_layout = "initial-layout"
         self.dimensions = dimensions
+        self.cell_size = (
+            mp.Vector3(2, 0, 2) if dimensions == mp.CYLINDRICAL else mp.Vector3(2, 2)
+        )
         self.m = m
         self.make_calls = []
 
@@ -1467,96 +1261,44 @@ class _FakeSimulationSpec:
         return () if sources is None else sources
 
 
-def test_multi_tda_objective_simulation_reuse_is_opt_in():
-    simulation_instances = []
+def test_broadband_custom_factory_creates_two_distinct_simulations():
+    instances = []
 
-    def make_simulation(sources=None):
-        simulation_instance = _FakeSimulation(0.05, 8)
-        simulation_instances.append(simulation_instance)
-        return simulation_instance
+    def make(sources=None):
+        sim = _FakeSimulation(0.05, 8)
+        instances.append(sim)
+        return sim
 
-    simulation = _FakeSimulationSpec(make_simulation)
-    default_obj = _make_native_multi_tda(
-        sim_factory=None,
-        simulation=simulation,
-    )
-    reused_obj = _make_native_multi_tda(
-        sim_factory=None,
-        simulation=simulation,
-        reuse_simulation=True,
-    )
-
-    assert default_obj.reuse_simulation is False
-    assert default_obj._reuse_simulation_for_adjoint is False
-    assert reused_obj.reuse_simulation is True
-    assert reused_obj._reuse_simulation_for_adjoint is True
-
+    objective = _make_native_broadband(sim_factory=make)
     with _fake_native_path():
-        default_obj.evaluate(np.array([0.0]), need_gradient=True)
+        objective.evaluate(np.array([0.0]))
 
-    assert len(simulation.make_calls) == 2
-    assert simulation.make_calls[0] is None
-    assert len(simulation.make_calls[1]) == 1
-    assert simulation_instances[0].events == ["run", "reset_meep"]
-    assert simulation_instances[1].events == ["run", "reset_meep"]
-
-    try:
-        _make_minimal_multi_tda(reuse_simulation=True)
-    except ValueError as exc:
-        assert "SimulationSpec.make" in str(exc)
-    else:
-        raise AssertionError("expected SimulationSpec requirement")
-
-    for invalid_reuse in (1, "false"):
-        try:
-            _make_minimal_multi_tda(reuse_simulation=invalid_reuse)
-        except ValueError as exc:
-            assert "boolean" in str(exc)
-        else:
-            raise AssertionError("expected boolean requirement")
+    assert len(instances) == 2
+    assert instances[0] is not instances[1]
+    assert all(sim.events == ["run", "reset_meep"] for sim in instances)
 
 
 class _FakeAdaptiveBalancer:
-    def __init__(self, source_boundary_decision=None, source_boundary_mode="auto"):
+    def __init__(self):
         self.prepared = []
         self.prepared_sources = []
         self.prepared_indexed_masks = []
         self.captured = []
         self.rebalanced = []
         self.last_report = {"applied": True}
-        self.source_boundary_decision = source_boundary_decision
-        self.source_boundary_mode = source_boundary_mode
 
     def prepare_initial_layout(
         self,
         simulation_spec,
         *,
         adjoint_source_positions,
-        adjoint_source_size,
-        adjoint_source_amplitude,
         indexed_source_mask=None,
         forward_sources=(),
     ):
         self.prepared.append(simulation_spec)
         self.prepared_indexed_masks.append(indexed_source_mask)
-        self.prepared_sources.append(
-            (
-                tuple(adjoint_source_positions),
-                adjoint_source_size,
-                adjoint_source_amplitude,
-            )
-        )
-        if self.source_boundary_decision is not None:
-            return self.source_boundary_decision
-        return type(
-            "SourceBoundaryDecision",
-            (),
-            {
-                "source_sizes": (adjoint_source_size,) * len(adjoint_source_positions),
-                "source_amplitudes": (adjoint_source_amplitude,)
-                * len(adjoint_source_positions),
-            },
-        )()
+        self.prepared_sources.append(tuple(adjoint_source_positions))
+        return None
 
     def capture_timing(self, sim):
         timing = ("timing", len(self.captured))
@@ -1617,10 +1359,10 @@ class _FakeNativeHistorySet:
         )
         for component in self.components:
             if component not in self.states:
-                history, path = self.make_history_memmap((row_capacity, max(width, 1)))
+                history, file = self.make_history_memmap((row_capacity, max(width, 1)))
                 self.states[component] = {
                     "array": history,
-                    "path": path,
+                    "file": file,
                     "width": width,
                     "signature": np.array([component, width], dtype=np.int64),
                 }
@@ -1658,10 +1400,7 @@ class _FakeNativeHistorySet:
                 )
                 history.flush()
                 state["array"] = None
-            path = state["path"]
-            if path is not None and os.path.exists(path):
-                os.unlink(path)
-                state["path"] = None
+            state["file"].close()
 
 
 class _FakeNativeAccumulator:
@@ -1713,23 +1452,23 @@ class _NativePathPointMonitor:
 
 @contextmanager
 def _fake_native_path():
-    original_history = multi_tda_module._NativeDesignHistorySet
-    original_accumulator = multi_tda_module._NativeDesignAccumulator
-    original_point_monitor = multi_tda_module.FastPointMonitor
-    original_adjoint_loop = multi_tda_module._run_native_adjoint_loop
+    original_history = broadband_module._NativeDesignHistorySet
+    original_accumulator = broadband_module._NativeDesignAccumulator
+    original_point_monitor = broadband_module.FastPointMonitor
+    original_adjoint_loop = broadband_module._run_native_adjoint_loop
     _FakeNativeHistorySet.instances = []
     _FakeNativeAccumulator.instances = []
     try:
-        multi_tda_module._NativeDesignHistorySet = _FakeNativeHistorySet
-        multi_tda_module._NativeDesignAccumulator = _FakeNativeAccumulator
-        multi_tda_module.FastPointMonitor = _NativePathPointMonitor
-        multi_tda_module._run_native_adjoint_loop = _run_fake_adjoint_loop
+        broadband_module._NativeDesignHistorySet = _FakeNativeHistorySet
+        broadband_module._NativeDesignAccumulator = _FakeNativeAccumulator
+        broadband_module.FastPointMonitor = _NativePathPointMonitor
+        broadband_module._run_native_adjoint_loop = _run_fake_adjoint_loop
         yield
     finally:
-        multi_tda_module._NativeDesignHistorySet = original_history
-        multi_tda_module._NativeDesignAccumulator = original_accumulator
-        multi_tda_module.FastPointMonitor = original_point_monitor
-        multi_tda_module._run_native_adjoint_loop = original_adjoint_loop
+        broadband_module._NativeDesignHistorySet = original_history
+        broadband_module._NativeDesignAccumulator = original_accumulator
+        broadband_module.FastPointMonitor = original_point_monitor
+        broadband_module._run_native_adjoint_loop = original_adjoint_loop
 
 
 class _RaisingSimulation:
@@ -1749,49 +1488,40 @@ class _RaisingSimulation:
         pass
 
 
-def test_multi_tda_value_only_scalarization_skips_autograd(monkeypatch):
+def test_broadband_value_only_scalarization_skips_autograd(monkeypatch):
     monkeypatch.setattr(
-        multi_tda_module,
+        broadband_module,
         "FastPointMonitor",
         _NativePathPointMonitor,
     )
     dt = 0.05
 
-    def scalarization_fn(band_objectives):
-        return float(2.0 * np.sum(band_objectives))
+    def joint(bands, dt):
+        return float(dt * sum(np.sum(np.abs(band) ** 2) for band in bands))
 
-    obj = tm.MultiTDAObjective(
+    obj = tm.BroadbandTDAObjective(
         update_design=lambda _: None,
         sim_factory=lambda sources=None: _FakeSimulation(dt, 48),
         t_final=1.0,
-        monitor_positions=[mp.Vector3()],
-        component=mp.Ez,
+        targets=tm.FieldTarget(mp.Vector3(), mp.Ez),
         wavelength_bands=[(0.4, 0.5)],
-        weights=[1.0],
         kernel_length=9,
-        pixel_chunk=1,
-        adjoint_source_size=mp.Vector3(),
-        adjoint_source_amplitude=1.0,
         dt=dt,
-        scalarization_fn=scalarization_fn,
+        objective=joint,
     )
 
     value, gradient = obj.evaluate(np.array([0.0]), need_gradient=False)
 
     assert gradient is None
     assert np.isfinite(value)
-    assert obj.last_band_objectives.shape == (1,)
-    assert obj.last_band_losses.shape == (1,)
-    assert obj.last_band_coeffs is None
-    assert obj.last_total_fom == 2.0 * obj.last_band_objectives[0]
-    assert obj.last_total_fom is not None
+    assert obj.last_total_fom == value
 
 
-def test_multi_tda_value_only_uses_custom_band_fom_without_adjoint_callback(
+def test_broadband_value_only_uses_custom_band_fom_without_adjoint_callback(
     monkeypatch,
 ):
     monkeypatch.setattr(
-        multi_tda_module,
+        broadband_module,
         "FastPointMonitor",
         _NativePathPointMonitor,
     )
@@ -1803,30 +1533,24 @@ def test_multi_tda_value_only_uses_custom_band_fom_without_adjoint_callback(
         ],
         dtype=np.complex128,
     )
-    adjoint_calls = []
+    calls = []
 
     def fom_fn(history, sample_dt):
         return 0.25 * np.sum(np.abs(history) ** 4) * sample_dt
 
-    def adjoint_signal_fn(history, sample_dt):
-        adjoint_calls.append(history)
-        return np.zeros_like(history)
+    def objective(bands, sample_dt):
+        calls.append(len(bands))
+        return sum(fom_fn(history, sample_dt) for history in bands)
 
-    obj = tm.MultiTDAObjective(
+    obj = tm.BroadbandTDAObjective(
         update_design=lambda _: None,
         sim_factory=lambda sources=None: _FakeSimulation(dt, 48),
         t_final=1.0,
-        monitor_positions=[mp.Vector3(), mp.Vector3(0.1)],
-        component=mp.Ez,
+        targets=[tm.FieldTarget(mp.Vector3(x), mp.Ez) for x in (0.0, 0.1)],
         wavelength_bands=[(0.4, 0.5), (0.5, 0.6)],
-        weights=[1.0, 1.0],
         kernel_length=9,
-        pixel_chunk=1,
-        adjoint_source_size=mp.Vector3(),
-        adjoint_source_amplitude=1.0,
         dt=dt,
-        fom_fn=fom_fn,
-        adjoint_signal_fn=adjoint_signal_fn,
+        objective=objective,
     )
     obj._distributed_filter_monitor_signals = lambda _: filtered
 
@@ -1836,19 +1560,11 @@ def test_multi_tda_value_only_uses_custom_band_fom_without_adjoint_callback(
         [fom_fn(filtered[:, band_index], dt) for band_index in range(filtered.shape[1])]
     )
     assert gradient is None
-    assert np.allclose(obj.last_band_objectives, expected)
     assert value == np.sum(expected)
-    assert adjoint_calls == []
-
-    obj.adjoint_signal_fn = lambda history, sample_dt: history[:-1]
-    with pytest.raises(ValueError, match="adjoint_signal_fn"):
-        obj._band_fom_values_and_adjoint_signals(
-            filtered,
-            need_gradient=True,
-        )
+    assert calls == [2]
 
 
-def test_multi_tda_objective_reduces_point_monitor_history_once_after_forward():
+def test_broadband_tda_objective_reduces_point_monitor_history_once_after_forward():
     class _DeferredPointMonitor:
         instances = []
 
@@ -1877,19 +1593,19 @@ def test_multi_tda_objective_reduces_point_monitor_history_once_after_forward():
             return _fake_indexed_transpose_stencil(self)
 
     dt = 0.05
-    obj = _make_minimal_multi_tda(
+    obj = _make_minimal_broadband(
         sim_factory=lambda sources=None: _FakeSimulation(dt, 8),
         t_final=0.2,
         kernel_length=3,
         dt=dt,
     )
 
-    original_point_monitor = multi_tda_module.FastPointMonitor
+    original_point_monitor = broadband_module.FastPointMonitor
     try:
-        multi_tda_module.FastPointMonitor = _DeferredPointMonitor
+        broadband_module.FastPointMonitor = _DeferredPointMonitor
         value, gradient = obj.evaluate(np.array([0.0]), need_gradient=False)
     finally:
-        multi_tda_module.FastPointMonitor = original_point_monitor
+        broadband_module.FastPointMonitor = original_point_monitor
 
     monitor = _DeferredPointMonitor.instances[-1]
     assert np.isfinite(value)
@@ -1899,27 +1615,23 @@ def test_multi_tda_objective_reduces_point_monitor_history_once_after_forward():
     assert monitor.reduced_shape == (8, 1)
 
 
-def test_multi_tda_objective_reuses_simulation_spec_for_adjoint_run():
+def test_broadband_tda_objective_reuses_simulation_spec_for_adjoint_run(monkeypatch):
     dt = 0.05
     simulation_instance = _FakeSimulation(dt, 8)
-    simulation = _FakeSimulationSpec(lambda sources=None: simulation_instance)
-    obj = tm.MultiTDAObjective(
+    simulation = restartable_spec(monkeypatch, lambda sources=None: simulation_instance)
+    obj = tm.BroadbandTDAObjective(
         update_design=lambda _: None,
         design=_make_design(),
         simulation=simulation,
         t_final=0.2,
-        monitor_positions=[mp.Vector3()],
-        component=mp.Ez,
+        targets=tm.FieldTarget(mp.Vector3(), mp.Ez),
         wavelength_bands=[(0.4, 0.5)],
-        weights=[1.0],
         kernel_length=3,
-        pixel_chunk=1,
         dt=dt,
-        reuse_simulation=True,
     )
 
     with _fake_native_path():
-        obj.evaluate(np.array([0.0]), need_gradient=True)
+        obj.evaluate(np.array([0.0]))
 
     assert simulation.make_calls == [None]
     assert simulation_instance.events == [
@@ -1937,42 +1649,33 @@ def test_multi_tda_objective_reuses_simulation_spec_for_adjoint_run():
     )
 
 
-def test_multi_tda_uses_indexed_source_only_for_zero_size_targets():
+def test_broadband_uses_indexed_sources_for_both_point_targets(monkeypatch):
     dt = 0.05
     simulation_instance = _FakeSimulation(dt, 8)
-    simulation = _FakeSimulationSpec(lambda sources=None: simulation_instance)
-    obj = tm.MultiTDAObjective(
+    simulation = restartable_spec(monkeypatch, lambda sources=None: simulation_instance)
+    obj = tm.BroadbandTDAObjective(
         update_design=lambda _: None,
         design=_make_design(),
         simulation=simulation,
         targets=[
-            tm.PointTarget(mp.Vector3(-0.1), mp.Ez),
-            tm.PointTarget(
-                mp.Vector3(0.1),
-                mp.Ez,
-                adjoint_source_size=mp.Vector3(0.1),
-            ),
+            tm.FieldTarget(mp.Vector3(-0.1), mp.Ez),
+            tm.FieldTarget(mp.Vector3(0.1), mp.Ez),
         ],
         t_final=0.2,
         wavelength_bands=[(0.4, 0.5), (0.5, 0.6)],
-        weights=[1.0, 1.0],
         kernel_length=3,
-        pixel_chunk=1,
         dt=dt,
-        reuse_simulation=True,
     )
 
     with _fake_native_path():
-        obj.evaluate(np.array([0.0]), need_gradient=True)
+        obj.evaluate(np.array([0.0]))
 
     sources = simulation_instance.changed_sources[0]
     assert len(sources) == 2
-    assert isinstance(sources[0], mp.IndexedSource)
-    assert isinstance(sources[1], mp.Source)
-    assert not isinstance(sources[1], mp.IndexedSource)
+    assert all(isinstance(source, mp.IndexedSource) for source in sources)
 
 
-def test_multi_tda_cylindrical_separate_adjoint_uses_negative_forward_mode():
+def test_broadband_cylindrical_separate_adjoint_uses_negative_forward_mode():
     dt = 0.05
     simulation_instances = []
 
@@ -1986,18 +1689,18 @@ def test_multi_tda_cylindrical_separate_adjoint_uses_negative_forward_mode():
         dimensions=mp.CYLINDRICAL,
         m=-1,
     )
-    obj = _make_native_multi_tda(
+    obj = _make_native_broadband(
         design=_make_cylindrical_design(),
         sim_factory=None,
         simulation=simulation,
-        component=mp.Hp,
+        targets=tm.FieldTarget(mp.Vector3(), mp.Hp),
         t_final=0.2,
         kernel_length=3,
         dt=dt,
     )
 
     with _fake_native_path():
-        obj.evaluate(np.array([0.0]), need_gradient=True)
+        obj.evaluate(np.array([0.0]))
 
     assert obj.gradient_components == (mp.Er, mp.Ep, mp.Ez)
     assert simulation.make_calls[0] is None
@@ -2007,7 +1710,7 @@ def test_multi_tda_cylindrical_separate_adjoint_uses_negative_forward_mode():
     assert _FakeNativeAccumulator.instances[-1].midpoint is False
 
 
-def test_multi_tda_cylindrical_builds_indexed_source_for_each_target():
+def test_broadband_cylindrical_builds_indexed_source_for_each_target():
     dt = 0.05
     amplitude = 1.0
     simulation = _FakeSimulationSpec(
@@ -2015,22 +1718,19 @@ def test_multi_tda_cylindrical_builds_indexed_source_for_each_target():
         dimensions=mp.CYLINDRICAL,
         m=1,
     )
-    obj = _make_native_multi_tda(
+    obj = _make_native_broadband(
         design=_make_cylindrical_design(),
         sim_factory=None,
         simulation=simulation,
-        monitor_positions=[mp.Vector3(0.7), mp.Vector3(0.9)],
-        component=mp.Er,
+        targets=[tm.FieldTarget(mp.Vector3(x), mp.Er) for x in (0.7, 0.9)],
         wavelength_bands=[(0.4, 0.5), (0.5, 0.6)],
-        weights=[1.0, 1.0],
         t_final=0.2,
         kernel_length=3,
-        adjoint_source_amplitude=amplitude,
         dt=dt,
     )
 
     with _fake_native_path():
-        obj.evaluate(np.array([0.0]), need_gradient=True)
+        obj.evaluate(np.array([0.0]))
 
     adjoint_sources, adjoint_mode = simulation.make_calls[1]
     assert adjoint_mode == -1
@@ -2043,7 +1743,7 @@ def test_multi_tda_cylindrical_builds_indexed_source_for_each_target():
     assert adjoint_sources[0].srcdata is not adjoint_sources[1].srcdata
 
 
-def test_multi_tda_cylindrical_maps_grouped_stencils_to_target_order(
+def test_broadband_cylindrical_maps_grouped_stencils_to_target_order(
     monkeypatch,
 ):
     class _TaggedPointMonitor:
@@ -2069,24 +1769,22 @@ def test_multi_tda_cylindrical_maps_grouped_stencils_to_target_order(
             )
 
     targets = [
-        tm.PointTarget(mp.Vector3(0.7), mp.Er, adjoint_source_amplitude=1.0),
-        tm.PointTarget(mp.Vector3(0.8), mp.Ep, adjoint_source_amplitude=1.0),
-        tm.PointTarget(mp.Vector3(0.9), mp.Er, adjoint_source_amplitude=1.0),
+        tm.FieldTarget(mp.Vector3(0.7), mp.Er),
+        tm.FieldTarget(mp.Vector3(0.8), mp.Ep),
+        tm.FieldTarget(mp.Vector3(0.9), mp.Er),
     ]
     simulation = _FakeSimulationSpec(
         lambda sources=None: _FakeSimulation(0.05, 8),
         dimensions=mp.CYLINDRICAL,
         m=1,
     )
-    obj = tm.MultiTDAObjective(
+    obj = tm.BroadbandTDAObjective(
         design=_make_cylindrical_design(),
         simulation=simulation,
         targets=targets,
         t_final=0.2,
         wavelength_bands=[(0.4, 0.5), (0.5, 0.6), (0.6, 0.7)],
-        weights=[1.0, 1.0, 1.0],
         kernel_length=3,
-        pixel_chunk=1,
         dt=0.05,
     )
     source_calls = []
@@ -2095,48 +1793,46 @@ def test_multi_tda_cylindrical_maps_grouped_stencils_to_target_order(
         time_source,
         component,
         center,
-        size,
-        amplitude,
         indexed_stencil,
     ):
-        source_calls.append((component, amplitude, indexed_stencil))
+        source_calls.append((component, indexed_stencil))
         return [object()]
 
     monkeypatch.setattr(
-        multi_tda_module,
+        broadband_module,
         "_adjoint_point_sources",
         capture_source,
     )
     monkeypatch.setattr(
-        multi_tda_module,
+        broadband_module,
         "_NativeDesignHistorySet",
         _FakeNativeHistorySet,
     )
     monkeypatch.setattr(
-        multi_tda_module,
+        broadband_module,
         "_NativeDesignAccumulator",
         _FakeNativeAccumulator,
     )
     monkeypatch.setattr(
-        multi_tda_module,
+        broadband_module,
         "_run_native_adjoint_loop",
         _run_fake_adjoint_loop,
     )
     monkeypatch.setattr(
-        multi_tda_module,
+        broadband_module,
         "FastPointMonitor",
         _TaggedPointMonitor,
     )
 
-    obj.evaluate(np.array([0.0]), need_gradient=True)
+    obj.evaluate(np.array([0.0]))
 
     assert [
-        (component, amplitude, stencil[0], stencil[1].tolist())
-        for component, amplitude, stencil in source_calls
+        (component, stencil[0], stencil[1].tolist())
+        for component, stencil in source_calls
     ] == [
-        (mp.Er, 1.0, ((mp.Er, 0),), [1.0]),
-        (mp.Ep, 1.0, ((mp.Ep, 0),), [1.0]),
-        (mp.Er, 1.0, ((mp.Er, 1),), [2.0]),
+        (mp.Er, ((mp.Er, 0),), [1.0]),
+        (mp.Ep, ((mp.Ep, 0),), [1.0]),
+        (mp.Er, ((mp.Er, 1),), [2.0]),
     ]
 
 
@@ -2152,7 +1848,7 @@ def test_multi_tda_cylindrical_maps_grouped_stencils_to_target_order(
         (mp.Hp, (mp.Er, mp.Ez)),
     ],
 )
-def test_multi_tda_cylindrical_gradient_components_follow_mode_polarization(
+def test_broadband_cylindrical_gradient_components_follow_mode_polarization(
     forward_mode,
     component,
     m0_components,
@@ -2163,11 +1859,11 @@ def test_multi_tda_cylindrical_gradient_components_follow_mode_polarization(
         m=forward_mode,
     )
 
-    obj = _make_native_multi_tda(
+    obj = _make_native_broadband(
         design=_make_cylindrical_design(),
         sim_factory=None,
         simulation=simulation,
-        component=component,
+        targets=tm.FieldTarget(mp.Vector3(), component),
         t_final=0.2,
         kernel_length=3,
         dt=0.05,
@@ -2177,27 +1873,27 @@ def test_multi_tda_cylindrical_gradient_components_follow_mode_polarization(
     assert obj.gradient_components == expected
 
 
-def test_multi_tda_cylindrical_reuse_flips_mode():
+def test_broadband_cylindrical_reuse_flips_mode(monkeypatch):
     dt = 0.05
     simulation_instance = _FakeSimulation(dt, 8)
-    simulation = _FakeSimulationSpec(
+    simulation = restartable_spec(
+        monkeypatch,
         lambda sources=None: simulation_instance,
         dimensions=mp.CYLINDRICAL,
         m=1,
     )
-    obj = _make_native_multi_tda(
+    obj = _make_native_broadband(
         design=_make_cylindrical_design(),
         sim_factory=None,
         simulation=simulation,
-        component=mp.Hr,
+        targets=tm.FieldTarget(mp.Vector3(), mp.Hr),
         t_final=0.2,
         kernel_length=3,
         dt=dt,
-        reuse_simulation=True,
     )
 
     with _fake_native_path():
-        obj.evaluate(np.array([0.0]), need_gradient=True)
+        obj.evaluate(np.array([0.0]))
 
     assert simulation.make_calls == [None]
     assert simulation_instance.events == [
@@ -2212,7 +1908,7 @@ def test_multi_tda_cylindrical_reuse_flips_mode():
     assert simulation_instance.m == -1
 
 
-def test_multi_tda_rejects_custom_cylindrical_gradient_factory():
+def test_broadband_rejects_custom_cylindrical_gradient_factory():
     dt = 0.05
 
     def make_simulation(sources=None):
@@ -2222,7 +1918,7 @@ def test_multi_tda_rejects_custom_cylindrical_gradient_factory():
         simulation.m = 1
         return simulation
 
-    obj = _make_native_multi_tda(
+    obj = _make_native_broadband(
         sim_factory=make_simulation,
         t_final=0.2,
         kernel_length=3,
@@ -2233,10 +1929,10 @@ def test_multi_tda_rejects_custom_cylindrical_gradient_factory():
         ValueError,
         "requires simulation=SimulationSpec",
     ):
-        obj.evaluate(np.array([0.0]), need_gradient=True)
+        obj.evaluate(np.array([0.0]))
 
 
-def test_multi_tda_rejects_cylindrical_spec_with_cartesian_design():
+def test_broadband_rejects_cylindrical_spec_with_cartesian_design():
     simulation = _FakeSimulationSpec(
         lambda sources=None: _FakeSimulation(0.05, 8),
         dimensions=mp.CYLINDRICAL,
@@ -2245,15 +1941,15 @@ def test_multi_tda_rejects_cylindrical_spec_with_cartesian_design():
 
     with np.testing.assert_raises_regex(
         ValueError,
-        "coordinate system must match",
+        "must not extend below r=0",
     ):
-        _make_native_multi_tda(
+        _make_native_broadband(
             sim_factory=None,
             simulation=simulation,
         )
 
 
-def test_multi_tda_accepts_cylindrical_adaptive_chunk_balancing():
+def test_broadband_accepts_cylindrical_adaptive_chunk_balancing():
     simulation = _FakeSimulationSpec(
         lambda sources=None: _FakeSimulation(0.05, 8),
         dimensions=mp.CYLINDRICAL,
@@ -2261,7 +1957,7 @@ def test_multi_tda_accepts_cylindrical_adaptive_chunk_balancing():
     )
     balancer = _FakeAdaptiveBalancer()
 
-    objective = _make_native_multi_tda(
+    objective = _make_native_broadband(
         design=_make_cylindrical_design(),
         sim_factory=None,
         simulation=simulation,
@@ -2271,25 +1967,20 @@ def test_multi_tda_accepts_cylindrical_adaptive_chunk_balancing():
     assert objective.chunk_balancer is balancer
 
 
-def test_multi_tda_objective_updates_time_grid_from_meep_fields_dt(monkeypatch):
+def test_broadband_tda_objective_updates_time_grid_from_meep_fields_dt(monkeypatch):
     monkeypatch.setattr(
-        multi_tda_module,
+        broadband_module,
         "FastPointMonitor",
         _NativePathPointMonitor,
     )
     dt = 0.03125
-    obj = tm.MultiTDAObjective(
+    obj = tm.BroadbandTDAObjective(
         update_design=lambda _: None,
         sim_factory=lambda sources=None: _FakeSimulation(dt, 16),
         t_final=0.25,
-        monitor_positions=[mp.Vector3()],
-        component=mp.Ez,
+        targets=tm.FieldTarget(mp.Vector3(), mp.Ez),
         wavelength_bands=[(0.4, 0.5)],
-        weights=[1.0],
         kernel_length=5,
-        pixel_chunk=1,
-        adjoint_source_size=mp.Vector3(),
-        adjoint_source_amplitude=1.0,
     )
 
     obj.evaluate(np.array([0.0]), need_gradient=False)
@@ -2299,15 +1990,15 @@ def test_multi_tda_objective_updates_time_grid_from_meep_fields_dt(monkeypatch):
     assert obj.run_time == obj.t_final
 
 
-def test_multi_tda_objective_falls_back_to_simulation_resolution():
-    obj = _make_minimal_multi_tda(dt=None)
+def test_broadband_tda_objective_falls_back_to_simulation_resolution():
+    obj = _make_minimal_broadband(dt=None)
     sim = type("ResolutionOnlySimulation", (), {"resolution": 8})()
 
     assert obj.time_step(sim) == 0.0625
 
 
-def test_multi_tda_objective_uses_courant_for_resolution_fallback():
-    obj = _make_minimal_multi_tda(dt=None)
+def test_broadband_tda_objective_uses_courant_for_resolution_fallback():
+    obj = _make_minimal_broadband(dt=None)
     sim = type(
         "ResolutionOnlySimulation",
         (),
@@ -2317,21 +2008,20 @@ def test_multi_tda_objective_uses_courant_for_resolution_fallback():
     assert obj.time_step(sim) == 0.03125
 
 
-def test_multi_tda_objective_validates_explicit_dt_against_meep_fields_dt():
-    obj = _make_minimal_multi_tda(dt=0.03125)
+def test_broadband_tda_objective_validates_explicit_dt_against_meep_fields_dt():
+    obj = _make_minimal_broadband(dt=0.03125)
 
     assert obj.time_step(_FakeSimulation(0.03125, 1)) == 0.03125
     with pytest.raises(ValueError, match="does not match Meep fields.dt"):
         obj.time_step(_FakeSimulation(0.04, 1))
 
 
-def test_multi_tda_objective_initializes_time_grid_from_simulation_courant():
+def test_broadband_tda_objective_initializes_time_grid_from_simulation_courant():
     simulation = tm.SimulationSpec(
         cell_size=mp.Vector3(1.0, 1.0),
-        resolution=10,
         courant=0.3,
     )
-    obj = _make_minimal_multi_tda(
+    obj = _make_minimal_broadband(
         dt=None,
         resolution=None,
         simulation=simulation,
@@ -2341,7 +2031,7 @@ def test_multi_tda_objective_initializes_time_grid_from_simulation_courant():
 
 
 def test_filter_monitor_signals_requires_resolved_time_grid():
-    obj = _make_minimal_multi_tda(dt=None)
+    obj = _make_minimal_broadband(dt=None)
 
     with np.testing.assert_raises_regex(
         RuntimeError,
@@ -2352,7 +2042,7 @@ def test_filter_monitor_signals_requires_resolved_time_grid():
 
 @pytest.mark.parametrize("shape", ((4,), (2, 4, 1)))
 def test_filter_monitor_signals_requires_two_dimensional_input(shape):
-    obj = _make_minimal_multi_tda()
+    obj = _make_minimal_broadband()
 
     with pytest.raises(ValueError, match=r"signals must have shape"):
         obj.filter_monitor_signals(np.zeros(shape, dtype=np.complex128))
@@ -2360,7 +2050,7 @@ def test_filter_monitor_signals_requires_two_dimensional_input(shape):
 
 @pytest.mark.parametrize("channel_count", (0, 2))
 def test_filter_monitor_signals_requires_expected_channel_width(channel_count):
-    obj = _make_minimal_multi_tda()
+    obj = _make_minimal_broadband()
 
     with pytest.raises(ValueError, match=r"signals.*channel"):
         obj.filter_monitor_signals(np.zeros((4, channel_count), dtype=np.complex128))
@@ -2368,7 +2058,7 @@ def test_filter_monitor_signals_requires_expected_channel_width(channel_count):
 
 @pytest.mark.parametrize("component", (mp.Ez, mp.Hy))
 @pytest.mark.parametrize("rounded_time", (False, True))
-def test_multi_tda_objective_adjoint_source_uses_reversed_forward_sample_times(
+def test_broadband_tda_objective_adjoint_source_uses_reversed_forward_sample_times(
     component,
     rounded_time,
 ):
@@ -2388,25 +2078,20 @@ def test_multi_tda_objective_adjoint_source_uses_reversed_forward_sample_times(
         simulations.append(sim)
         return sim
 
-    obj = tm.MultiTDAObjective(
+    obj = tm.BroadbandTDAObjective(
         update_design=lambda _: None,
         design=_make_design(),
         sim_factory=make_simulation,
         t_final=sample_start + 3 * dt,
-        monitor_positions=[mp.Vector3()],
-        component=component,
+        targets=tm.FieldTarget(mp.Vector3(), component),
         wavelength_bands=[(0.4, 0.5)],
-        weights=[1.0],
         kernel_length=3,
-        pixel_chunk=1,
-        adjoint_source_size=mp.Vector3(),
-        adjoint_source_amplitude=1.0,
         dt=dt,
     )
 
     obj._filter_transpose_adjoint_signals = lambda *_: raw_covector[:, None]
     with _fake_native_path():
-        obj.evaluate(np.array([0.0]), need_gradient=True)
+        obj.evaluate(np.array([0.0]))
 
     assert len(sources) == 1
     expected_forward_times = sample_start + dt * np.arange(4)
@@ -2428,7 +2113,7 @@ def test_multi_tda_objective_adjoint_source_uses_reversed_forward_sample_times(
     )
 
 
-def test_multi_tda_objective_stores_real_meep_histories_as_float64():
+def test_broadband_tda_objective_stores_real_meep_histories_as_float64():
     class _RealSampleSimulation(_FakeSimulation):
         def __init__(self):
             super().__init__(0.05, 8)
@@ -2437,163 +2122,53 @@ def test_multi_tda_objective_stores_real_meep_histories_as_float64():
         def get_field_point(self, component, position):
             return float(self.index + 1)
 
-    obj = _make_native_multi_tda(
+    obj = _make_native_broadband(
         sim_factory=lambda sources=None: _RealSampleSimulation(),
         dt=0.05,
     )
 
     with _fake_native_path():
-        obj.evaluate(np.array([0.0]), need_gradient=True)
+        obj.evaluate(np.array([0.0]))
 
     assert _FakeNativeHistorySet.instances[0].history_dtype == np.dtype(np.float64)
 
 
-@pytest.mark.parametrize("regional_target", (False, True))
-def test_multi_tda_gradient_rejects_nonunit_logical_amplitude_before_forward(
-    regional_target,
-):
-    simulations = []
-
-    class _FieldRepresentationSimulation(_FakeSimulation):
-        def __init__(self, fields_are_real):
-            super().__init__(0.05, 8)
-            self.fields.is_real = fields_are_real
-
-        def get_field_point(self, component, position):
-            value = float(self.index + 1)
-            return value if self.fields.is_real else complex(value)
-
-    def factory(sources=None):
-        simulation = _FieldRepresentationSimulation(
-            fields_are_real=sources is not None,
-        )
-        simulations.append(simulation)
-        return simulation
-
-    target = (
-        tm.FieldRegionTarget(
-            (mp.Vector3(-0.2), mp.Vector3(0.2)),
-            mp.Ez,
-            adjoint_source_amplitude=1.0j,
-        )
-        if regional_target
-        else tm.PointTarget(
-            mp.Vector3(),
-            mp.Ez,
-            adjoint_source_amplitude=1.0j,
-        )
-    )
-    simulation = _FakeSimulationSpec(factory)
-    obj = _make_native_multi_tda(
-        sim_factory=None,
-        simulation=simulation,
-        targets=[target],
-        monitor_positions=None,
-        component=None,
-        adjoint_source_size=None,
-        adjoint_source_amplitude=None,
-        dt=0.05,
-    )
-
-    with _fake_native_path():
-        with pytest.raises(
-            ValueError,
-            match="requires adjoint_source_amplitude=1",
-        ):
-            obj.evaluate(np.array([0.0]), need_gradient=True)
-
-    assert simulations == []
-
-
-def test_multi_tda_nonunit_adjoint_amplitude_allows_value_only_only():
-    class _FieldRepresentationSimulation(_FakeSimulation):
-        def __init__(self, fields_are_real):
-            super().__init__(0.05, 8)
-            self.fields.is_real = fields_are_real
-
-        def get_field_point(self, component, position):
-            value = float(self.index + 1)
-            return value if self.fields.is_real else complex(value)
-
-    real_value_only = _make_native_multi_tda(
-        sim_factory=lambda sources=None: _FieldRepresentationSimulation(True),
-        adjoint_source_amplitude=1.0j,
-        dt=0.05,
-    )
-    with _fake_native_path():
-        value, gradient = real_value_only.evaluate(
-            np.array([0.0]),
-            need_gradient=False,
-        )
-    assert np.isfinite(value)
-    assert gradient is None
-
-    simulations = []
-
-    def real_forward_complex_adjoint_factory(sources=None):
-        simulation = _FieldRepresentationSimulation(
-            fields_are_real=sources is None,
-        )
-        simulations.append(simulation)
-        return simulation
-
-    complex_gradient = _make_native_multi_tda(
-        sim_factory=real_forward_complex_adjoint_factory,
-        adjoint_source_amplitude=1.0j,
-        dt=0.05,
-    )
-    with _fake_native_path():
-        with pytest.raises(
-            ValueError,
-            match="requires adjoint_source_amplitude=1",
-        ):
-            complex_gradient.evaluate(
-                np.array([0.0]),
-                need_gradient=True,
-            )
-    assert simulations == []
-
-
-def test_multi_tda_rejects_simulation_mode_mutation_before_gradient_run():
+def test_broadband_rejects_simulation_mode_mutation_before_gradient_run():
     simulation = _FakeSimulationSpec(
         lambda sources=None: pytest.fail("simulation must not be constructed"),
         dimensions=mp.CYLINDRICAL,
         m=1,
     )
-    obj = _make_native_multi_tda(
+    obj = _make_native_broadband(
         design=_make_cylindrical_design(),
         sim_factory=None,
         simulation=simulation,
-        monitor_positions=[mp.Vector3(0.5)],
-        component=mp.Er,
+        targets=tm.FieldTarget(mp.Vector3(0.5), mp.Er),
         wavelength_bands=[(0.4, 0.5)],
-        weights=[1.0],
         dt=0.05,
     )
     simulation.m = 0
 
     with pytest.raises(ValueError, match="must not change"):
-        obj.evaluate(np.array([0.0]), need_gradient=True)
+        obj.evaluate(np.array([0.0]))
 
 
 @pytest.mark.parametrize(
     "position",
     (mp.Vector3(-0.1, 0.0, 0.0), mp.Vector3(0.1, 0.2, 0.0)),
 )
-def test_multi_tda_rejects_invalid_cylindrical_point_coordinates(position):
+def test_broadband_rejects_invalid_cylindrical_point_coordinates(position):
     simulation = _FakeSimulationSpec(
         lambda sources=None: _FakeSimulation(0.05, 8),
         dimensions=mp.CYLINDRICAL,
         m=0,
     )
-    obj = _make_native_multi_tda(
+    obj = _make_native_broadband(
         design=_make_cylindrical_design(),
         sim_factory=None,
         simulation=simulation,
-        monitor_positions=[position],
-        component=mp.Ez,
+        targets=tm.FieldTarget(position, mp.Ez),
         wavelength_bands=[(0.4, 0.5)],
-        weights=[1.0],
         dt=0.05,
     )
 
@@ -2601,46 +2176,34 @@ def test_multi_tda_rejects_invalid_cylindrical_point_coordinates(position):
         obj.evaluate(np.array([0.0]), need_gradient=False)
 
 
-def test_multi_tda_objective_cleans_history_memmaps_when_forward_run_raises():
-    obj = _make_native_multi_tda(
+def _track_history_files(obj):
+    history_files = []
+    allocate = obj._make_history_memmap
+
+    def track_file(shape, *, dtype=None):
+        history, file = allocate(shape, dtype=dtype)
+        history_files.append(file)
+        return history, file
+
+    obj._make_history_memmap = track_file
+    return history_files
+
+
+def test_broadband_tda_objective_cleans_history_memmaps_when_forward_run_raises():
+    obj = _make_native_broadband(
         sim_factory=lambda sources=None: _RaisingSimulation(),
     )
-    history_paths = []
+    history_files = _track_history_files(obj)
+    with _fake_native_path(), pytest.raises(RuntimeError, match="simulation failed"):
+        obj.evaluate(np.array([0.0]))
 
-    with tempfile.TemporaryDirectory() as tmpdir:
-
-        def make_history_memmap(shape, *, dtype=None):
-            fd, path = tempfile.mkstemp(
-                prefix="tama_test_history_",
-                suffix=".dat",
-                dir=tmpdir,
-            )
-            os.close(fd)
-            history_paths.append(path)
-            return (
-                np.memmap(
-                    path,
-                    dtype=obj.history_dtype if dtype is None else dtype,
-                    mode="w+",
-                    shape=shape,
-                ),
-                path,
-            )
-
-        obj._make_history_memmap = make_history_memmap
-        try:
-            with _fake_native_path():
-                obj.evaluate(np.array([0.0]), need_gradient=True)
-        except RuntimeError as exc:
-            assert "simulation failed" in str(exc)
-        else:
-            raise AssertionError("expected simulation failure")
-
-        assert history_paths
-        assert not any(os.path.exists(path) for path in history_paths)
+    assert history_files
+    assert all(file.closed for file in history_files)
 
 
-def test_multi_tda_objective_cleans_reused_simulation_when_adjoint_run_raises():
+def test_broadband_tda_objective_cleans_reused_simulation_when_adjoint_run_raises(
+    monkeypatch,
+):
     class _FailingAdjointSimulation(_FakeSimulation):
         def run(self, callback, until):
             if self.events.count("run") == 1:
@@ -2652,54 +2215,26 @@ def test_multi_tda_objective_cleans_reused_simulation_when_adjoint_run_raises():
 
     dt = 0.05
     simulation_instance = _FailingAdjointSimulation(dt, 8)
-    simulation = _FakeSimulationSpec(lambda sources=None: simulation_instance)
-    obj = tm.MultiTDAObjective(
+    simulation = restartable_spec(monkeypatch, lambda sources=None: simulation_instance)
+    obj = tm.BroadbandTDAObjective(
         update_design=lambda _: None,
         design=_make_design(),
         simulation=simulation,
         t_final=0.2,
-        monitor_positions=[mp.Vector3()],
-        component=mp.Ez,
+        targets=tm.FieldTarget(mp.Vector3(), mp.Ez),
         wavelength_bands=[(0.4, 0.5)],
-        weights=[1.0],
         kernel_length=3,
-        pixel_chunk=1,
         dt=dt,
-        reuse_simulation=True,
     )
-    history_paths = []
+    history_files = _track_history_files(obj)
+    with (
+        _fake_native_path(),
+        pytest.raises(RuntimeError, match="adjoint simulation failed"),
+    ):
+        obj.evaluate(np.array([0.0]))
 
-    with tempfile.TemporaryDirectory() as tmpdir:
-
-        def make_history_memmap(shape, *, dtype=None):
-            fd, path = tempfile.mkstemp(
-                prefix="tama_test_history_",
-                suffix=".dat",
-                dir=tmpdir,
-            )
-            os.close(fd)
-            history_paths.append(path)
-            return (
-                np.memmap(
-                    path,
-                    dtype=obj.history_dtype if dtype is None else dtype,
-                    mode="w+",
-                    shape=shape,
-                ),
-                path,
-            )
-
-        obj._make_history_memmap = make_history_memmap
-        try:
-            with _fake_native_path():
-                obj.evaluate(np.array([0.0]), need_gradient=True)
-        except RuntimeError as exc:
-            assert "adjoint simulation failed" in str(exc)
-        else:
-            raise AssertionError("expected adjoint simulation failure")
-
-        assert history_paths
-        assert not any(os.path.exists(path) for path in history_paths)
+    assert history_files
+    assert all(file.closed for file in history_files)
 
     assert simulation_instance.events == [
         "run",
@@ -2711,7 +2246,7 @@ def test_multi_tda_objective_cleans_reused_simulation_when_adjoint_run_raises():
     ]
 
 
-def test_multi_tda_objective_sampling_interval_subsamples_design_grid_only():
+def test_broadband_tda_objective_sampling_interval_subsamples_design_grid_only():
     dt = 0.05
 
     def evaluate(
@@ -2722,7 +2257,7 @@ def test_multi_tda_objective_sampling_interval_subsamples_design_grid_only():
         reconstruction_window="kaiser",
         reconstruction_half_width=64,
     ):
-        obj = _make_native_multi_tda(
+        obj = _make_native_broadband(
             sim_factory=lambda sources=None: _FakeSimulation(dt, samples),
             dt=dt,
             sampling_interval=sampling_interval,
@@ -2740,7 +2275,7 @@ def test_multi_tda_objective_sampling_interval_subsamples_design_grid_only():
             return original_filter(signals)
 
         obj._distributed_filter_monitor_signals = capture_monitor_samples
-        value, gradient = obj.evaluate(np.array([0.0]), need_gradient=True)
+        value, gradient = obj.evaluate(np.array([0.0]))
         history = _FakeNativeHistorySet.instances[-1]
         accumulator = _FakeNativeAccumulator.instances[-1]
         return (
@@ -2771,7 +2306,7 @@ def test_multi_tda_objective_sampling_interval_subsamples_design_grid_only():
     assert np.allclose(nyquist_rate[0], full_rate[0])
 
 
-def test_multi_tda_objective_uses_automatic_scalarization_coefficients():
+def test_broadband_tda_objective_uses_automatic_scalarization_coefficients():
     dt = 0.05
     seen = {"adjoint_values": []}
 
@@ -2786,23 +2321,20 @@ def test_multi_tda_objective_uses_automatic_scalarization_coefficients():
     def scalarization_fn(band_objectives):
         return 2.0 * band_objectives[0] + 1.5 * band_objectives[1] ** 2
 
-    obj = tm.MultiTDAObjective(
+    obj = tm.BroadbandTDAObjective(
         update_design=lambda _: None,
         design=_make_design(),
         sim_factory=lambda sources=None: _FakeSimulation(dt, 8),
         t_final=7 * dt,
-        monitor_positions=[mp.Vector3(), mp.Vector3(0.1)],
-        component=mp.Ez,
+        targets=[tm.FieldTarget(mp.Vector3(x), mp.Ez) for x in (0.0, 0.1)],
         wavelength_bands=[(0.4, 0.5), (0.5, 0.6)],
-        weights=[1.0, 1.0],
         kernel_length=3,
-        pixel_chunk=1,
-        adjoint_source_size=mp.Vector3(),
-        adjoint_source_amplitude=1.0,
         dt=dt,
-        scalarization_fn=scalarization_fn,
+        objective=lambda bands, dt: scalarization_fn(
+            [0.5 * dt * npa.sum(npa.abs(b) ** 2) for b in bands]
+        ),
     )
-    obj.weighted_kernels = [
+    obj.kernels = [
         np.array([1.0, 2.0, 3.0]),
         np.array([4.0, 5.0, 6.0]),
     ]
@@ -2814,111 +2346,31 @@ def test_multi_tda_objective_uses_automatic_scalarization_coefficients():
     ).astype(np.complex128)
     obj._distributed_filter_monitor_signals = lambda _: filtered
 
-    original_tabulated_sources = multi_tda_module._tabulated_cubic_sources
+    original_tabulated_sources = broadband_module._tabulated_cubic_sources
     try:
-        multi_tda_module._tabulated_cubic_sources = fake_tabulated_sources
+        broadband_module._tabulated_cubic_sources = fake_tabulated_sources
         with _fake_native_path():
-            obj.evaluate(np.array([0.0]), need_gradient=True)
+            obj.evaluate(np.array([0.0]))
     finally:
-        multi_tda_module._tabulated_cubic_sources = original_tabulated_sources
+        broadband_module._tabulated_cubic_sources = original_tabulated_sources
 
     assert len(seen["adjoint_values"]) == 1
     expected_coefficients = (
         2.0,
-        3.0 * obj.last_band_objectives[1],
+        1.5 * dt * np.sum(np.abs(filtered[:, 1]) ** 2),
     )
-    assert np.allclose(obj.last_band_coeffs, expected_coefficients)
     for band_index, coefficient in enumerate(expected_coefficients):
         expected = np.conjugate(
-            multi_tda_module.temporal_convolve_signal_transpose(
+            broadband_module.temporal_convolve_signal_transpose(
                 filtered[:, band_index] * coefficient,
-                obj.weighted_kernels[band_index],
+                obj.kernels[band_index],
                 dt,
             )
         )[::-1]
         assert np.allclose(seen["adjoint_values"][0][:, band_index], expected)
 
 
-def test_multi_tda_objective_uses_custom_per_band_adjoint_signals():
-    dt = 0.05
-    seen = {"adjoint_values": []}
-
-    class _FakeInterp:
-        def __call__(self, _):
-            return 0.0
-
-    def fake_tabulated_sources(times, values):
-        seen["adjoint_values"].append(np.array(values, copy=True))
-        return tuple(_FakeInterp() for _ in range(np.asarray(values).shape[1]))
-
-    def fom_fn(history, sample_dt):
-        return 0.25 * np.sum(np.abs(history) ** 4) * sample_dt
-
-    def adjoint_signal_fn(history, sample_dt):
-        return np.abs(history) ** 2 * np.conjugate(history)
-
-    def scalarization_fn(band_objectives):
-        return float(np.sum(band_objectives)), np.array([2.0, 3.0])
-
-    obj = tm.MultiTDAObjective(
-        update_design=lambda _: None,
-        design=_make_design(),
-        sim_factory=lambda sources=None: _FakeSimulation(dt, 8),
-        t_final=7 * dt,
-        monitor_positions=[mp.Vector3(), mp.Vector3(0.1)],
-        component=mp.Ez,
-        wavelength_bands=[(0.4, 0.5), (0.5, 0.6)],
-        weights=[1.0, 1.0],
-        kernel_length=3,
-        pixel_chunk=1,
-        adjoint_source_size=mp.Vector3(),
-        adjoint_source_amplitude=1.0,
-        dt=dt,
-        fom_fn=fom_fn,
-        adjoint_signal_fn=adjoint_signal_fn,
-        scalarization_fn=scalarization_fn,
-    )
-    obj.weighted_kernels = [
-        np.array([1.0, 2.0, 3.0]),
-        np.array([4.0, 5.0, 6.0]),
-    ]
-    filtered = np.column_stack(
-        [
-            np.linspace(1.0, 2.0, 10) + 1j * np.linspace(0.2, 0.9, 10),
-            np.linspace(3.0, 4.0, 10) - 1j * np.linspace(0.4, 1.1, 10),
-        ]
-    ).astype(np.complex128)
-    obj._distributed_filter_monitor_signals = lambda _: filtered
-
-    original_tabulated_sources = multi_tda_module._tabulated_cubic_sources
-    try:
-        multi_tda_module._tabulated_cubic_sources = fake_tabulated_sources
-        with _fake_native_path():
-            obj.evaluate(np.array([0.0]), need_gradient=True)
-    finally:
-        multi_tda_module._tabulated_cubic_sources = original_tabulated_sources
-
-    expected_objectives = np.array(
-        [fom_fn(filtered[:, band_index], dt) for band_index in range(filtered.shape[1])]
-    )
-    assert np.allclose(obj.last_band_objectives, expected_objectives)
-    assert len(seen["adjoint_values"]) == 1
-    for band_index, coefficient in enumerate((2.0, 3.0)):
-        filtered_signal = adjoint_signal_fn(
-            filtered[:, band_index],
-            dt,
-        )
-        expected = np.conjugate(
-            multi_tda_module.temporal_convolve_signal_transpose(
-                np.conjugate(filtered_signal * coefficient),
-                obj.weighted_kernels[band_index],
-                dt,
-            )
-        )[::-1]
-        assert np.allclose(seen["adjoint_values"][0][:, band_index], expected)
-
-
-def test_multi_tda_objective_dense_derivative_preserves_forward_history():
+def test_broadband_tda_objective_dense_derivative_preserves_forward_history():
     dt = 0.05
     samples = 8
     steps = np.arange(1, samples + 1, dtype=float)
@@ -2929,13 +2381,13 @@ def test_multi_tda_objective_dense_derivative_preserves_forward_history():
         simulation.forward_history_values = history_values
         return simulation
 
-    obj = _make_native_multi_tda(
+    obj = _make_native_broadband(
         sim_factory=make_simulation,
         dt=dt,
     )
 
     with _fake_native_path():
-        obj.evaluate(np.array([0.0]), need_gradient=True)
+        obj.evaluate(np.array([0.0]))
 
     history = _FakeNativeHistorySet.instances[-1]
     accumulator = _FakeNativeAccumulator.instances[-1]
@@ -2945,7 +2397,7 @@ def test_multi_tda_objective_dense_derivative_preserves_forward_history():
     expected_derivative[-1] = 0
     expected_derivative = expected_derivative.reshape(
         samples,
-        *obj.design.shape,
+        *obj._design.shape,
     )[::-1]
     accumulated = np.stack([values for _, values in accumulator.accumulated])
 
@@ -2953,166 +2405,99 @@ def test_multi_tda_objective_dense_derivative_preserves_forward_history():
     assert np.array_equal(accumulated, expected_derivative)
 
 
-def test_multi_tda_objective_rejects_dense_history_with_one_sample():
-    obj = _make_native_multi_tda(
+def test_broadband_tda_objective_rejects_dense_history_with_one_sample():
+    obj = _make_native_broadband(
         sim_factory=lambda sources=None: _FakeSimulation(0.05, 1),
         dt=0.05,
     )
 
     with _fake_native_path():
         with pytest.raises(RuntimeError, match="at least two field samples"):
-            obj.evaluate(np.array([0.0]), need_gradient=True)
+            obj.evaluate(np.array([0.0]))
 
 
-def test_multi_tda_objective_auto_pixel_chunk():
-    assert (
-        tm.auto_pixel_chunk(
-            20,
-            nproc=1,
-            target_chunks_per_rank=10,
-            min_pixel_chunk=3,
-            max_pixel_chunk=7,
-        )
-        == 3
-    )
-
-    obj = tm.MultiTDAObjective(
-        update_design=lambda _: None,
-        design=_make_design((10, 2)),
-        sim_factory=lambda sources=None: None,
-        t_final=1.0,
-        monitor_positions=[mp.Vector3()],
-        component=mp.Ez,
-        wavelength_bands=[(0.4, 0.5)],
-        weights=[1.0],
-        kernel_length=9,
-        pixel_chunk="auto",
-        target_chunks_per_rank=10,
-        min_pixel_chunk=3,
-        max_pixel_chunk=7,
-        adjoint_source_size=mp.Vector3(),
-        adjoint_source_amplitude=1.0,
-        dt=0.05,
-    )
-
-    assert obj.pixel_chunk == 3
-
-
-def test_multi_tda_objective_accepts_bundled_design_simulation_and_targets():
+def test_broadband_tda_objective_accepts_bundled_design_simulation_and_targets():
     air = mp.Medium(epsilon=1.0)
     dielectric = mp.Medium(epsilon=4.0)
-    design = tm.DesignGrid(
-        material_grid=mp.MaterialGrid(mp.Vector3(2, 2), air, dielectric),
-        center=mp.Vector3(),
+    design = mp.Block(
         size=mp.Vector3(2.0, 2.0),
-        shape=(2, 2),
-        background=air,
-        design_material=dielectric,
+        material=mp.MaterialGrid(mp.Vector3(2, 2), air, dielectric),
     )
     simulation = tm.SimulationSpec(
         cell_size=mp.Vector3(1.0, 1.0),
-        boundary_layers=[],
-        geometry=[],
-        sources=[],
-        resolution=10,
     )
-    amplitude = 0.6 - 0.8j
     targets = [
-        tm.PointTarget(
-            position=mp.Vector3(0.0, 0.1),
+        tm.FieldTarget(
+            positions=mp.Vector3(0.0, 0.1),
             component=mp.Ez,
-            adjoint_source_amplitude=amplitude,
         ),
-        tm.PointTarget(
-            position=mp.Vector3(0.0, 0.2),
+        tm.FieldTarget(
+            positions=mp.Vector3(0.0, 0.2),
             component=mp.Ez,
-            adjoint_source_amplitude=amplitude,
         ),
     ]
 
-    obj = tm.MultiTDAObjective(
+    obj = tm.BroadbandTDAObjective(
         design=design,
         simulation=simulation,
         targets=targets,
         t_final=1.0,
         wavelength_bands=[(0.4, 0.5), (0.5, 0.6)],
-        weights=[1.0, 1.0],
         kernel_length=9,
-        pixel_chunk=1,
         dt=0.05,
     )
 
     assert obj.design is design
-    assert obj.monitor_positions == [target.position for target in targets]
+    assert obj.monitor_positions == [target.positions for target in targets]
     assert obj.component == mp.Ez
-    assert obj.gradient_components == (mp.Ex, mp.Ey, mp.Ez)
-    assert obj.adjoint_source_amplitude == amplitude
+    assert obj.gradient_components == (mp.Ez,)
 
 
-def test_multi_tda_objective_accepts_heterogeneous_target_settings():
+def test_broadband_tda_objective_accepts_heterogeneous_target_settings():
     targets = [
-        tm.PointTarget(
-            position=mp.Vector3(-0.2, 0.1),
+        tm.FieldTarget(
+            positions=mp.Vector3(-0.2, 0.1),
             component=mp.Ex,
-            adjoint_source_size=mp.Vector3(0.1, 0.0),
-            adjoint_source_amplitude=0.5 + 0.25j,
         ),
-        tm.PointTarget(
-            position=mp.Vector3(0.3, -0.1),
+        tm.FieldTarget(
+            positions=mp.Vector3(0.3, -0.1),
             component=mp.Ey,
-            adjoint_source_size=mp.Vector3(0.0, 0.2),
-            adjoint_source_amplitude=1.5 - 0.75j,
         ),
     ]
 
-    obj = tm.MultiTDAObjective(
+    obj = tm.BroadbandTDAObjective(
         update_design=lambda _: None,
         design=_make_design(),
         sim_factory=lambda sources=None: None,
         targets=targets,
         t_final=1.0,
         wavelength_bands=[(0.4, 0.5), (0.5, 0.6)],
-        weights=[1.0, 1.0],
         kernel_length=9,
-        pixel_chunk=1,
         dt=0.05,
     )
 
-    assert obj.monitor_positions == [target.position for target in targets]
+    assert obj.monitor_positions == [target.positions for target in targets]
     assert obj.target_components == (mp.Ex, mp.Ey)
-    assert obj.adjoint_source_sizes == (
-        mp.Vector3(0.1, 0.0),
-        mp.Vector3(0.0, 0.2),
-    )
-    assert obj.adjoint_source_amplitudes == (
-        0.5 + 0.25j,
-        1.5 - 0.75j,
-    )
     assert obj.component is None
-    assert obj.adjoint_source_size is None
-    assert obj.adjoint_source_amplitude is None
     assert obj.gradient_components == (mp.Ex, mp.Ey)
 
 
-def test_multi_tda_field_regions_preserve_each_band_history_shape_and_sources():
+def test_broadband_field_regions_preserve_each_band_history_shape_and_sources():
     dt = 0.05
     targets = [
-        tm.PointTarget(
+        tm.FieldTarget(
             mp.Vector3(-0.3, 0.1),
             mp.Ez,
-            adjoint_source_amplitude=1.0,
         ),
-        tm.FieldRegionTarget(
+        tm.FieldTarget(
             (
                 mp.Vector3(-0.1, 0.2),
                 mp.Vector3(0.1, 0.2),
             ),
             mp.Ez,
             sample_shape=(1, 2),
-            spatial_weights=(1.0, 2.0),
-            adjoint_source_amplitude=1.0,
         ),
-        tm.FieldRegionTarget(
+        tm.FieldTarget(
             (
                 mp.Vector3(-0.2, -0.2),
                 mp.Vector3(0.0, -0.2),
@@ -3120,23 +2505,16 @@ def test_multi_tda_field_regions_preserve_each_band_history_shape_and_sources():
             ),
             mp.Ez,
             sample_shape=(3,),
-            spatial_weights=(1.0, 1.5, 2.0),
-            adjoint_source_amplitude=1.0,
         ),
     ]
     simulation = _FakeSimulationSpec(lambda sources=None: _FakeSimulation(dt, 8))
     fom_shapes = []
-    adjoint_shapes = []
 
-    def fom_fn(history, sample_dt):
-        fom_shapes.append(history.shape)
-        return float(np.sum(np.abs(history) ** 2) * sample_dt)
+    def objective(bands, sample_dt):
+        fom_shapes.extend(history.shape for history in bands)
+        return sample_dt * sum(npa.sum(npa.abs(history) ** 2) for history in bands)
 
-    def adjoint_signal_fn(history, sample_dt):
-        adjoint_shapes.append(history.shape)
-        return np.ones_like(history, dtype=np.complex128)
-
-    obj = tm.MultiTDAObjective(
+    obj = tm.BroadbandTDAObjective(
         update_design=lambda _: None,
         design=_make_design(),
         simulation=simulation,
@@ -3147,20 +2525,16 @@ def test_multi_tda_field_regions_preserve_each_band_history_shape_and_sources():
             (0.5, 0.6),
             (0.6, 0.7),
         ],
-        weights=[1.0, 1.0, 1.0],
         kernel_length=3,
-        pixel_chunk=1,
         dt=dt,
-        fom_fn=fom_fn,
-        adjoint_signal_fn=adjoint_signal_fn,
+        objective=objective,
     )
 
     with _fake_native_path():
-        value, gradient = obj.evaluate(np.array([0.0]), need_gradient=True)
+        value, gradient = obj.evaluate(np.array([0.0]))
 
     expected_shapes = [(10,), (10, 1, 2), (10, 3)]
     assert fom_shapes == expected_shapes
-    assert adjoint_shapes == expected_shapes
     assert np.isfinite(value)
     assert gradient.shape == (1,)
 
@@ -3172,36 +2546,27 @@ def test_multi_tda_field_regions_preserve_each_band_history_shape_and_sources():
     ] == [1.0] * 6
 
 
-def test_multi_tda_field_regions_deduplicate_matching_monitor_channels():
+def test_broadband_field_regions_deduplicate_matching_monitor_channels():
     positions = (
         mp.Vector3(-0.1),
         mp.Vector3(),
         mp.Vector3(0.1),
     )
     targets = (
-        tm.FieldRegionTarget(
+        tm.FieldTarget(
             positions[:2],
             mp.Ez,
             sample_shape=(1, 2),
-            spatial_weights=(0.4, 0.6),
-            adjoint_source_amplitude=1.0 + 0.5j,
         ),
-        tm.FieldRegionTarget(
+        tm.FieldTarget(
             positions[1:],
             mp.Ez,
             sample_shape=(2,),
-            spatial_weights=(0.3, 0.7),
-            adjoint_source_amplitude=1.0 + 0.5j,
         ),
     )
-    obj = _make_minimal_multi_tda(
-        monitor_positions=None,
-        component=None,
-        adjoint_source_size=None,
-        adjoint_source_amplitude=None,
+    obj = _make_minimal_broadband(
         targets=targets,
         wavelength_bands=[(0.4, 0.5), (0.5, 0.6)],
-        weights=[1.0, 1.0],
     )
 
     assert len(obj._flat_target_positions) == 4
@@ -3211,43 +2576,20 @@ def test_multi_tda_field_regions_deduplicate_matching_monitor_channels():
     assert np.array_equal(obj._target_monitor_indices[1], (1, 2))
 
 
-def test_multi_tda_field_regions_preserve_distinct_source_operators():
+def test_broadband_field_regions_preserve_distinct_source_operators():
     position = mp.Vector3(0.1, -0.2)
-    common = dict(
-        positions=(position,),
-        component=mp.Ez,
-        adjoint_source_amplitude=1.0,
-    )
-    changed_amplitude = (
-        tm.FieldRegionTarget(**common),
-        tm.FieldRegionTarget(**{**common, "adjoint_source_amplitude": 2.0}),
-    )
-    changed_component = (
-        tm.FieldRegionTarget(**common),
-        tm.FieldRegionTarget(
-            (position,),
-            mp.Ey,
-            adjoint_source_amplitude=1.0,
-        ),
+    targets = (tm.FieldTarget((position,), mp.Ez), tm.FieldTarget((position,), mp.Ey))
+    obj = _make_minimal_broadband(
+        targets=targets,
+        wavelength_bands=[(0.4, 0.5), (0.5, 0.6)],
     )
 
-    for targets in (changed_amplitude, changed_component):
-        obj = _make_minimal_multi_tda(
-            monitor_positions=None,
-            component=None,
-            adjoint_source_size=None,
-            adjoint_source_amplitude=None,
-            targets=targets,
-            wavelength_bands=[(0.4, 0.5), (0.5, 0.6)],
-            weights=[1.0, 1.0],
-        )
-
-        assert len(obj._flat_target_positions) == 2
-        assert len(obj._monitor_target_positions) == 2
-        assert not obj._uses_deduplicated_monitors
+    assert len(obj._flat_target_positions) == 2
+    assert len(obj._monitor_target_positions) == 2
+    assert not obj._uses_deduplicated_monitors
 
 
-def test_multi_tda_field_regions_sample_only_unique_monitor_channels(
+def test_broadband_field_regions_sample_only_unique_monitor_channels(
     monkeypatch,
 ):
     class RecordingPointMonitor(_NativePathPointMonitor):
@@ -3258,7 +2600,7 @@ def test_multi_tda_field_regions_sample_only_unique_monitor_channels(
             self.__class__.instances.append(self)
 
     monkeypatch.setattr(
-        multi_tda_module,
+        broadband_module,
         "FastPointMonitor",
         RecordingPointMonitor,
     )
@@ -3268,18 +2610,13 @@ def test_multi_tda_field_regions_sample_only_unique_monitor_channels(
         mp.Vector3(0.1),
     )
     targets = (
-        tm.FieldRegionTarget(positions[:2], mp.Ez),
-        tm.FieldRegionTarget(positions[1:], mp.Ez),
+        tm.FieldTarget(positions[:2], mp.Ez),
+        tm.FieldTarget(positions[1:], mp.Ez),
     )
-    obj = _make_minimal_multi_tda(
+    obj = _make_minimal_broadband(
         sim_factory=lambda sources=None: _FakeSimulation(0.05, 8),
-        monitor_positions=None,
-        component=None,
-        adjoint_source_size=None,
-        adjoint_source_amplitude=None,
         targets=targets,
         wavelength_bands=[(0.4, 0.5), (0.5, 0.6)],
-        weights=[1.0, 1.0],
     )
     history_shapes = []
     evaluate_bands = obj._distributed_deduplicated_band_objectives
@@ -3303,42 +2640,24 @@ def test_multi_tda_field_regions_sample_only_unique_monitor_channels(
     assert history_shapes == [(8, 3)]
 
 
-def test_multi_tda_deduplicated_regional_pullback_matches_logical_channels():
+def test_broadband_deduplicated_regional_pullback_matches_logical_channels():
     rng = np.random.default_rng(20260803)
-    positions = (
-        mp.Vector3(-0.1),
-        mp.Vector3(),
-        mp.Vector3(0.1),
-    )
+    spec = tm.SimulationSpec(cell_size=mp.Vector3(1, 1), resolution=4)
     targets = (
-        tm.FieldRegionTarget(
-            positions[:2],
-            mp.Ez,
-            sample_shape=(1, 2),
-            spatial_weights=(0.4, 0.6),
-        ),
-        tm.FieldRegionTarget(
-            positions[1:],
-            mp.Ez,
-            sample_shape=(2,),
-            spatial_weights=(0.3, 0.7),
+        tm.FieldTarget((mp.Vector3(-0.25), mp.Vector3()), mp.Ez, sample_shape=(1, 2)),
+        tm.FieldTarget(
+            mp.Volume(center=mp.Vector3(0.125), size=mp.Vector3(0.25)), mp.Ez
         ),
     )
 
-    def second_fom(history, dt):
-        return dt * npa.sum(npa.abs(history) ** 4)
-
-    obj = _make_minimal_multi_tda(
-        monitor_positions=None,
-        component=None,
-        adjoint_source_size=None,
-        adjoint_source_amplitude=None,
+    obj = _make_minimal_broadband(
         targets=targets,
+        simulation=spec,
+        sim_factory=None,
         wavelength_bands=[(0.4, 0.5), (0.5, 0.6)],
-        weights=[1.0, 0.8],
-        fom_fn=(None, second_fom),
-        scalarization_fn=lambda values: values[0] + 0.3 * values[1] ** 2,
     )
+    assert len(obj._monitor_target_positions) == 3
+    np.testing.assert_array_equal(obj.target_spatial_weights[1], [0.125, 0.125])
     unique_history = rng.standard_normal(
         (23, len(obj._monitor_target_positions))
     ) + 1j * rng.standard_normal((23, len(obj._monitor_target_positions)))
@@ -3348,13 +2667,8 @@ def test_multi_tda_deduplicated_regional_pullback_matches_logical_channels():
         filtered,
         need_gradient=True,
     )
-    expected_total, band_coeffs, _ = obj._evaluate_scalarization(
-        expected_objectives,
-        need_gradient=True,
-    )
     logical_adjoint = obj._filter_transpose_adjoint_signals(
         filtered_adjoint,
-        band_coeffs,
     )
     expected_unique_adjoint = np.zeros_like(unique_history)
     for logical_index, monitor_index in enumerate(obj._flat_to_monitor_indices):
@@ -3364,46 +2678,37 @@ def test_multi_tda_deduplicated_regional_pullback_matches_logical_channels():
         ]
 
     actual_objectives = obj._distributed_deduplicated_band_objectives(unique_history)
-    actual_total, actual_coeffs, _ = obj._evaluate_scalarization(
-        actual_objectives,
-        need_gradient=True,
-    )
     actual_unique_adjoint = obj._distributed_deduplicated_adjoint_signals(
         unique_history,
-        actual_coeffs,
     )
 
     assert np.allclose(actual_objectives, expected_objectives)
-    assert np.allclose(actual_total, expected_total)
-    assert np.allclose(actual_coeffs, band_coeffs)
     assert np.allclose(actual_unique_adjoint, expected_unique_adjoint)
 
 
-def test_multi_tda_field_region_gradient_requires_simulation_spec():
-    target = tm.FieldRegionTarget(
+def test_broadband_field_region_gradient_requires_simulation_spec():
+    target = tm.FieldTarget(
         (mp.Vector3(-0.1), mp.Vector3(0.1)),
         mp.Ez,
     )
-    obj = tm.MultiTDAObjective(
+    obj = tm.BroadbandTDAObjective(
         update_design=lambda _: None,
         design=_make_design(),
         sim_factory=lambda sources=None: _FakeSimulation(0.05, 8),
         targets=[target],
         t_final=0.2,
         wavelength_bands=[(0.4, 0.5)],
-        weights=[1.0],
         kernel_length=3,
-        pixel_chunk=1,
         dt=0.05,
     )
 
     with pytest.raises(ValueError, match="requires simulation=SimulationSpec"):
-        obj.evaluate(np.array([0.0]), need_gradient=True)
+        obj.evaluate(np.array([0.0]))
 
 
-def test_multi_tda_flux_target_filters_fields_before_power(monkeypatch):
+def test_broadband_flux_target_filters_fields_before_power(monkeypatch):
     monkeypatch.setattr(
-        multi_tda_module,
+        broadband_module,
         "FastPointMonitor",
         _NativePathPointMonitor,
     )
@@ -3419,17 +2724,15 @@ def test_multi_tda_flux_target_filters_fields_before_power(monkeypatch):
         callback_shapes.append(power.shape)
         return np.sum(power) * sample_dt
 
-    obj = tm.MultiTDAObjective(
+    obj = tm.BroadbandTDAObjective(
         update_design=lambda _: None,
         sim_factory=lambda sources=None: _FluxFakeSimulation(dt, 8),
         targets=[target],
         t_final=7 * dt,
         wavelength_bands=[(0.4, 0.5)],
-        weights=[1.25],
         kernel_length=3,
-        pixel_chunk=1,
         dt=dt,
-        fom_fn=fom_fn,
+        objective=lambda bands, dt: fom_fn(bands[0], dt),
     )
 
     value, gradient = obj.evaluate(np.array([0.0]), need_gradient=False)
@@ -3452,22 +2755,20 @@ def test_multi_tda_flux_target_filters_fields_before_power(monkeypatch):
     assert gradient is None
 
 
-def test_multi_tda_flux_targets_deduplicate_exact_monitor_channels():
+def test_broadband_flux_targets_deduplicate_exact_monitor_channels():
     positions = (mp.Vector3(-0.1), mp.Vector3(0.1))
     target = tm.FluxTarget(
         positions,
         normal=mp.Vector3(1.0),
         spatial_weights=(0.4, 0.6),
     )
-    obj = tm.MultiTDAObjective(
+    obj = tm.BroadbandTDAObjective(
         update_design=lambda _: None,
         sim_factory=lambda sources=None: _FluxFakeSimulation(0.05, 8),
         targets=[target, target],
         t_final=0.2,
         wavelength_bands=[(0.4, 0.5), (0.5, 0.6)],
-        weights=[1.0, 1.0],
         kernel_length=3,
-        pixel_chunk=1,
         dt=0.05,
     )
 
@@ -3479,7 +2780,7 @@ def test_multi_tda_flux_targets_deduplicate_exact_monitor_channels():
     )
 
 
-def test_multi_tda_flux_targets_sample_only_unique_overlapping_channels(
+def test_broadband_flux_targets_sample_only_unique_overlapping_channels(
     monkeypatch,
 ):
     class RecordingPointMonitor(_NativePathPointMonitor):
@@ -3490,7 +2791,7 @@ def test_multi_tda_flux_targets_sample_only_unique_overlapping_channels(
             self.__class__.instances.append(self)
 
     monkeypatch.setattr(
-        multi_tda_module,
+        broadband_module,
         "FastPointMonitor",
         RecordingPointMonitor,
     )
@@ -3509,15 +2810,13 @@ def test_multi_tda_flux_targets_sample_only_unique_overlapping_channels(
             normal=mp.Vector3(1.0),
         ),
     ]
-    obj = tm.MultiTDAObjective(
+    obj = tm.BroadbandTDAObjective(
         update_design=lambda _: None,
         sim_factory=lambda sources=None: _FluxFakeSimulation(0.05, 8),
         targets=targets,
         t_final=0.2,
         wavelength_bands=[(0.4, 0.5), (0.5, 0.6)],
-        weights=[1.0, 1.0],
         kernel_length=3,
-        pixel_chunk=1,
         dt=0.05,
     )
     history_shapes = []
@@ -3545,7 +2844,7 @@ def test_multi_tda_flux_targets_sample_only_unique_overlapping_channels(
     assert history_shapes[0][1] == 12
 
 
-def test_multi_tda_deduplicated_flux_pullback_matches_logical_channels():
+def test_broadband_deduplicated_flux_pullback_matches_logical_channels():
     rng = np.random.default_rng(17)
     positions = (mp.Vector3(-0.1), mp.Vector3(0.1))
     target = tm.FluxTarget(
@@ -3553,15 +2852,13 @@ def test_multi_tda_deduplicated_flux_pullback_matches_logical_channels():
         normal=mp.Vector3(1.0),
         spatial_weights=(0.4, 0.6),
     )
-    obj = tm.MultiTDAObjective(
+    obj = tm.BroadbandTDAObjective(
         update_design=lambda _: None,
         sim_factory=lambda sources=None: _FluxFakeSimulation(0.05, 8),
         targets=[target, target],
         t_final=0.2,
         wavelength_bands=[(0.4, 0.5), (0.5, 0.6)],
-        weights=[1.0, 0.8],
         kernel_length=3,
-        pixel_chunk=1,
         dt=0.05,
     )
     unique_history = rng.standard_normal(
@@ -3573,10 +2870,8 @@ def test_multi_tda_deduplicated_flux_pullback_matches_logical_channels():
         filtered,
         need_gradient=True,
     )
-    band_coeffs = np.array([0.7, -0.3])
     logical_adjoint = obj._filter_transpose_adjoint_signals(
         filtered_adjoint,
-        band_coeffs,
     )
     expected_unique_adjoint = np.zeros_like(unique_history)
     for logical_index, monitor_index in enumerate(obj._flat_to_monitor_indices):
@@ -3588,56 +2883,45 @@ def test_multi_tda_deduplicated_flux_pullback_matches_logical_channels():
     actual_objectives = obj._distributed_deduplicated_band_objectives(unique_history)
     actual_unique_adjoint = obj._distributed_deduplicated_adjoint_signals(
         unique_history,
-        band_coeffs,
     )
 
     assert np.allclose(actual_objectives, expected_objectives)
     assert np.allclose(actual_unique_adjoint, expected_unique_adjoint)
 
 
-def test_multi_tda_deduplicated_second_pass_skips_custom_fom():
+def test_joint_deduplicated_flux_objective_is_evaluated_once():
     calls = []
     target = tm.FluxTarget(
         (mp.Vector3(),),
         normal=mp.Vector3(1.0),
     )
 
-    def fom_fn(power, dt):
-        calls.append("fom")
-        return np.sum(power) * dt
+    def objective(bands, dt):
+        calls.append(len(bands))
+        return dt * sum(npa.sum(power) for power in bands)
 
-    def adjoint_signal_fn(power, dt):
-        calls.append("adjoint")
-        return np.ones_like(power)
-
-    obj = tm.MultiTDAObjective(
+    obj = tm.BroadbandTDAObjective(
         update_design=lambda _: None,
         sim_factory=lambda sources=None: _FluxFakeSimulation(0.05, 8),
         targets=[target, target],
         t_final=0.2,
         wavelength_bands=[(0.4, 0.5), (0.5, 0.6)],
-        weights=[1.0, 0.8],
         kernel_length=3,
-        pixel_chunk=1,
         dt=0.05,
-        fom_fn=fom_fn,
-        adjoint_signal_fn=adjoint_signal_fn,
+        objective=objective,
     )
     history = np.ones(
         (8, len(obj._monitor_target_positions)),
         dtype=np.complex128,
     )
 
-    obj._distributed_deduplicated_band_objectives(history)
-    obj._distributed_deduplicated_adjoint_signals(
-        history,
-        np.ones(2),
-    )
-
-    assert calls == ["fom", "fom", "adjoint", "adjoint"]
+    filtered = obj._joint_filtered_histories(history, False)
+    _, covectors, _ = obj._joint_observation_pullbacks(filtered, False, (), True)
+    assert covectors.shape[1] == len(obj._flat_target_positions)
+    assert calls == [2]
 
 
-def test_multi_tda_overlapping_flux_targets_sum_shared_adjoint_sources():
+def test_broadband_overlapping_flux_targets_sum_shared_adjoint_sources():
     class KeyedPointMonitor(_NativePathPointMonitor):
         def indexed_transpose_stencil(self):
             return (
@@ -3676,15 +2960,16 @@ def test_multi_tda_overlapping_flux_targets_sum_shared_adjoint_sources():
     weights = (1.0, 0.8)
 
     def make_objective(simulation, selected_targets, selected_bands, selected_weights):
-        return tm.MultiTDAObjective(
+        return tm.BroadbandTDAObjective(
             design=_make_design(),
             simulation=simulation,
             targets=selected_targets,
             t_final=0.2,
             wavelength_bands=selected_bands,
-            weights=selected_weights,
+            filter_bank="independent",
+            objective=lambda bands, dt: dt
+            * sum(w**2 * npa.sum(b) for w, b in zip(selected_weights, bands)),
             kernel_length=3,
-            pixel_chunk=1,
             dt=dt,
         )
 
@@ -3717,10 +3002,10 @@ def test_multi_tda_overlapping_flux_targets_sum_shared_adjoint_sources():
     ]
 
     with _fake_native_path():
-        multi_tda_module.FastPointMonitor = KeyedPointMonitor
-        combined.evaluate(np.array([0.0]), need_gradient=True)
+        broadband_module.FastPointMonitor = KeyedPointMonitor
+        combined.evaluate(np.array([0.0]))
         for objective in separate:
-            objective.evaluate(np.array([0.0]), need_gradient=True)
+            objective.evaluate(np.array([0.0]))
 
     assert [len(sources) for sources in combined_simulation.make_calls[1:]] == [12]
     times = np.array([0.15, 0.2, 0.25])
@@ -3752,20 +3037,16 @@ def test_multi_tda_overlapping_flux_targets_sum_shared_adjoint_sources():
         )
 
 
-def test_multi_tda_flux_target_combines_electric_and_magnetic_adjoint_sources():
+def test_broadband_flux_target_combines_electric_and_magnetic_adjoint_sources():
     dt = 0.05
     simulation = _FakeSimulationSpec(lambda sources=None: _FluxFakeSimulation(dt, 8))
     callback_shapes = []
 
     def fom_fn(power, sample_dt):
         callback_shapes.append(power.shape)
-        return np.sum(power) * sample_dt
+        return npa.sum(power) * sample_dt
 
-    def adjoint_signal_fn(power, sample_dt):
-        callback_shapes.append(power.shape)
-        return np.ones_like(power)
-
-    obj = tm.MultiTDAObjective(
+    obj = tm.BroadbandTDAObjective(
         design=_make_design(),
         simulation=simulation,
         targets=[
@@ -3776,18 +3057,15 @@ def test_multi_tda_flux_target_combines_electric_and_magnetic_adjoint_sources():
         ],
         t_final=7 * dt,
         wavelength_bands=[(0.4, 0.5)],
-        weights=[1.0],
         kernel_length=3,
-        pixel_chunk=1,
         dt=dt,
-        fom_fn=fom_fn,
-        adjoint_signal_fn=adjoint_signal_fn,
+        objective=lambda bands, dt: fom_fn(bands[0], dt),
     )
 
     with _fake_native_path():
-        _, gradient = obj.evaluate(np.array([0.0]), need_gradient=True)
+        _, gradient = obj.evaluate(np.array([0.0]))
 
-    assert callback_shapes == [(9,), (9,)]
+    assert callback_shapes == [(9,)]
     assert obj.gradient_components == (mp.Ex, mp.Ey, mp.Ez)
     assert len(simulation.make_calls) == 2
     assert [len(sources) for sources in simulation.make_calls[1:]] == [4]
@@ -3802,11 +3080,11 @@ def test_multi_tda_flux_target_combines_electric_and_magnetic_adjoint_sources():
     assert gradient.shape == (1,)
 
 
-def test_multi_tda_flux_target_reuses_simulation_for_combined_adjoint():
+def test_broadband_flux_target_reuses_simulation_for_combined_adjoint(monkeypatch):
     dt = 0.05
     simulation_instance = _FluxFakeSimulation(dt, 8)
-    simulation = _FakeSimulationSpec(lambda sources=None: simulation_instance)
-    obj = tm.MultiTDAObjective(
+    simulation = restartable_spec(monkeypatch, lambda sources=None: simulation_instance)
+    obj = tm.BroadbandTDAObjective(
         design=_make_design(),
         simulation=simulation,
         targets=[
@@ -3817,15 +3095,12 @@ def test_multi_tda_flux_target_reuses_simulation_for_combined_adjoint():
         ],
         t_final=0.2,
         wavelength_bands=[(0.4, 0.5)],
-        weights=[1.0],
         kernel_length=3,
-        pixel_chunk=1,
         dt=dt,
-        reuse_simulation=True,
     )
 
     with _fake_native_path():
-        obj.evaluate(np.array([0.0]), need_gradient=True)
+        obj.evaluate(np.array([0.0]))
 
     assert simulation.make_calls == [None]
     assert simulation_instance.events == [
@@ -3838,7 +3113,7 @@ def test_multi_tda_flux_target_reuses_simulation_for_combined_adjoint():
     ]
 
 
-def test_multi_tda_flux_reuse_cleans_failed_adjoint_setup():
+def test_broadband_flux_reuse_cleans_failed_adjoint_setup(monkeypatch):
     class _FailingRestartSimulation(_FluxFakeSimulation):
         def restart_fields(self):
             self.events.append("restart_fields")
@@ -3846,8 +3121,8 @@ def test_multi_tda_flux_reuse_cleans_failed_adjoint_setup():
 
     dt = 0.05
     simulation_instance = _FailingRestartSimulation(dt, 8)
-    simulation = _FakeSimulationSpec(lambda sources=None: simulation_instance)
-    obj = tm.MultiTDAObjective(
+    simulation = restartable_spec(monkeypatch, lambda sources=None: simulation_instance)
+    obj = tm.BroadbandTDAObjective(
         design=_make_design(),
         simulation=simulation,
         targets=[
@@ -3858,16 +3133,13 @@ def test_multi_tda_flux_reuse_cleans_failed_adjoint_setup():
         ],
         t_final=0.2,
         wavelength_bands=[(0.4, 0.5)],
-        weights=[1.0],
         kernel_length=3,
-        pixel_chunk=1,
         dt=dt,
-        reuse_simulation=True,
     )
 
     with _fake_native_path():
         with pytest.raises(RuntimeError, match="restart failed"):
-            obj.evaluate(np.array([0.0]), need_gradient=True)
+            obj.evaluate(np.array([0.0]))
 
     assert simulation_instance.events == [
         "run",
@@ -3876,44 +3148,29 @@ def test_multi_tda_flux_reuse_cleans_failed_adjoint_setup():
     ]
 
 
-def test_multi_tda_flux_target_rejects_unsupported_gradient_paths():
+def test_broadband_flux_target_rejects_unsupported_gradient_paths():
     target = tm.FluxTarget(
         (mp.Vector3(),),
         normal=mp.Vector3(1.0),
     )
-    arbitrary_factory = tm.MultiTDAObjective(
+    arbitrary_factory = tm.BroadbandTDAObjective(
         design=_make_design(),
         sim_factory=lambda sources=None: _FluxFakeSimulation(0.05, 8),
         targets=[target],
         t_final=0.2,
         wavelength_bands=[(0.4, 0.5)],
-        weights=[1.0],
         kernel_length=3,
-        pixel_chunk=1,
         dt=0.05,
     )
     with pytest.raises(
         ValueError,
         match="FluxTarget gradient evaluation requires",
     ):
-        arbitrary_factory.evaluate(np.array([0.0]), need_gradient=True)
+        arbitrary_factory.evaluate(np.array([0.0]))
 
     simulation = _FakeSimulationSpec(lambda sources=None: _FluxFakeSimulation(0.05, 8))
-    with pytest.raises(ValueError, match="source_boundary_mode='finite'"):
-        tm.MultiTDAObjective(
-            design=_make_design(),
-            simulation=simulation,
-            targets=[target],
-            t_final=0.2,
-            wavelength_bands=[(0.4, 0.5)],
-            weights=[1.0],
-            kernel_length=3,
-            pixel_chunk=1,
-            dt=0.05,
-            chunk_balancer=_FakeAdaptiveBalancer(source_boundary_mode="finite"),
-        )
     with pytest.raises(ValueError, match="x-y plane"):
-        tm.MultiTDAObjective(
+        tm.BroadbandTDAObjective(
             design=_make_design(),
             simulation=simulation,
             targets=[
@@ -3924,18 +3181,17 @@ def test_multi_tda_flux_target_rejects_unsupported_gradient_paths():
             ],
             t_final=0.2,
             wavelength_bands=[(0.4, 0.5)],
-            weights=[1.0],
             kernel_length=3,
-            pixel_chunk=1,
             dt=0.05,
         )
 
 
-def test_multi_tda_flux_value_rejects_out_of_plane_2d_normal_at_runtime():
+def test_broadband_flux_value_rejects_out_of_plane_2d_normal_at_runtime():
     dt = 0.05
     simulation = _FluxFakeSimulation(dt, 8)
     simulation.cell_size = mp.Vector3(2.0, 2.0)
-    obj = tm.MultiTDAObjective(
+    simulation.resolution = 10
+    obj = tm.BroadbandTDAObjective(
         update_design=lambda values: None,
         sim_factory=lambda sources=None: simulation,
         targets=[
@@ -3946,9 +3202,7 @@ def test_multi_tda_flux_value_rejects_out_of_plane_2d_normal_at_runtime():
         ],
         t_final=0.2,
         wavelength_bands=[(0.4, 0.5)],
-        weights=[1.0],
         kernel_length=3,
-        pixel_chunk=1,
         dt=dt,
     )
 
@@ -3956,11 +3210,11 @@ def test_multi_tda_flux_value_rejects_out_of_plane_2d_normal_at_runtime():
         obj.evaluate(np.array([0.0]), need_gradient=False)
 
 
-def test_multi_tda_cylindrical_flux_value_plain_factory_uses_runtime_channels(
+def test_broadband_cylindrical_flux_value_plain_factory_uses_runtime_channels(
     monkeypatch,
 ):
     monkeypatch.setattr(
-        multi_tda_module,
+        broadband_module,
         "FastPointMonitor",
         _NativePathPointMonitor,
     )
@@ -3971,15 +3225,13 @@ def test_multi_tda_cylindrical_flux_value_plain_factory_uses_runtime_channels(
         normal=mp.Vector3(0.0, 0.0, 1.0),
         spatial_weights=(1.25,),
     )
-    obj = tm.MultiTDAObjective(
+    obj = tm.BroadbandTDAObjective(
         update_design=lambda values: None,
         sim_factory=lambda sources=None: simulation,
         targets=[target],
         t_final=7 * dt,
         wavelength_bands=[(0.4, 0.5)],
-        weights=[1.0],
         kernel_length=3,
-        pixel_chunk=1,
         dt=dt,
     )
 
@@ -4012,11 +3264,11 @@ def test_multi_tda_cylindrical_flux_value_plain_factory_uses_runtime_channels(
     assert gradient is None
 
 
-def test_multi_tda_cylindrical_eigenmode_value_plain_factory_uses_runtime_channels(
+def test_broadband_cylindrical_eigenmode_value_plain_factory_uses_runtime_channels(
     monkeypatch,
 ):
     monkeypatch.setattr(
-        multi_tda_module,
+        broadband_module,
         "FastPointMonitor",
         _NativePathPointMonitor,
     )
@@ -4034,15 +3286,13 @@ def test_multi_tda_cylindrical_eigenmode_value_plain_factory_uses_runtime_channe
         },
         reference_m=0,
     )
-    obj = tm.MultiTDAObjective(
+    obj = tm.BroadbandTDAObjective(
         update_design=lambda values: None,
         sim_factory=lambda sources=None: simulation,
         targets=[target],
         t_final=7 * dt,
         wavelength_bands=[(0.4, 0.5)],
-        weights=[1.0],
         kernel_length=3,
-        pixel_chunk=1,
         dt=dt,
     )
 
@@ -4076,11 +3326,11 @@ def test_multi_tda_cylindrical_eigenmode_value_plain_factory_uses_runtime_channe
     assert gradient is None
 
 
-def test_multi_tda_plain_factory_rejects_surface_coordinate_change(
+def test_broadband_plain_factory_rejects_surface_coordinate_change(
     monkeypatch,
 ):
     monkeypatch.setattr(
-        multi_tda_module,
+        broadband_module,
         "FastPointMonitor",
         _NativePathPointMonitor,
     )
@@ -4088,7 +3338,7 @@ def test_multi_tda_plain_factory_rejects_surface_coordinate_change(
     cylindrical_simulation = _CylindricalFluxFakeSimulation(dt, 8)
     cartesian_simulation = _FluxFakeSimulation(dt, 8)
     simulations = iter((cylindrical_simulation, cartesian_simulation))
-    obj = tm.MultiTDAObjective(
+    obj = tm.BroadbandTDAObjective(
         update_design=lambda values: None,
         sim_factory=lambda sources=None: next(simulations),
         targets=[
@@ -4099,9 +3349,7 @@ def test_multi_tda_plain_factory_rejects_surface_coordinate_change(
         ],
         t_final=0.2,
         wavelength_bands=[(0.4, 0.5)],
-        weights=[1.0],
         kernel_length=3,
-        pixel_chunk=1,
         dt=dt,
     )
 
@@ -4121,14 +3369,14 @@ def test_multi_tda_plain_factory_rejects_surface_coordinate_change(
     assert cartesian_simulation.events == ["reset_meep"]
 
 
-def test_multi_tda_explicit_cartesian_metadata_rejects_cylindrical_factory():
+def test_broadband_explicit_cartesian_metadata_rejects_cylindrical_factory():
     dt = 0.05
     simulation = _CylindricalFluxFakeSimulation(dt, 8)
     simulation_metadata = _FakeSimulationSpec(
         lambda sources=None: _FluxFakeSimulation(dt, 8),
         dimensions=2,
     )
-    obj = tm.MultiTDAObjective(
+    obj = tm.BroadbandTDAObjective(
         update_design=lambda values: None,
         sim_factory=lambda sources=None: simulation,
         simulation=simulation_metadata,
@@ -4140,9 +3388,7 @@ def test_multi_tda_explicit_cartesian_metadata_rejects_cylindrical_factory():
         ],
         t_final=0.2,
         wavelength_bands=[(0.4, 0.5)],
-        weights=[1.0],
         kernel_length=3,
-        pixel_chunk=1,
         dt=dt,
     )
 
@@ -4156,127 +3402,20 @@ def test_multi_tda_explicit_cartesian_metadata_rejects_cylindrical_factory():
     assert simulation_metadata.make_calls == []
 
 
-@pytest.mark.parametrize(
-    "legacy_override",
-    [
-        {"monitor_positions": [mp.Vector3(-0.2), mp.Vector3(0.2)]},
-        {"component": mp.Ey},
-        {"adjoint_source_size": mp.Vector3(0.1)},
-        {"adjoint_source_amplitude": 2.0},
-    ],
-)
-def test_multi_tda_field_region_rejects_legacy_target_overrides(
-    legacy_override,
-):
-    targets = [
-        tm.PointTarget(mp.Vector3(-0.2), mp.Ez),
-        tm.FieldRegionTarget(
-            (mp.Vector3(0.1), mp.Vector3(0.2)),
-            mp.Ez,
-        ),
-    ]
-
-    with pytest.raises(ValueError, match="legacy target arguments"):
-        tm.MultiTDAObjective(
-            update_design=lambda _: None,
-            sim_factory=lambda sources=None: _FakeSimulation(0.05, 8),
-            targets=targets,
-            t_final=0.2,
-            wavelength_bands=[(0.4, 0.5), (0.5, 0.6)],
-            weights=[1.0, 1.0],
-            kernel_length=3,
-            pixel_chunk=1,
-            dt=0.05,
-            **legacy_override,
-        )
-
-
-@pytest.mark.parametrize(
-    "monitor_positions",
-    [
-        [mp.Vector3()],
-        [mp.Vector3(), mp.Vector3(), mp.Vector3()],
-    ],
-)
-def test_multi_tda_point_targets_validate_monitor_position_override_count(
-    monitor_positions,
-):
-    targets = [
-        tm.PointTarget(mp.Vector3(-0.2), mp.Ez),
-        tm.PointTarget(mp.Vector3(0.2), mp.Ez),
-    ]
-
-    with pytest.raises(
-        ValueError,
-        match="monitor_positions must match the number of targets",
-    ):
-        tm.MultiTDAObjective(
-            update_design=lambda _: None,
-            sim_factory=lambda sources=None: _FakeSimulation(0.05, 8),
-            targets=targets,
-            monitor_positions=monitor_positions,
-            t_final=0.2,
-            wavelength_bands=[(0.4, 0.5), (0.5, 0.6)],
-            weights=[1.0, 1.0],
-            kernel_length=3,
-            pixel_chunk=1,
-            dt=0.05,
-        )
-
-
-def test_multi_tda_objective_requires_one_target_per_band():
+def test_broadband_tda_objective_requires_one_target_per_band():
     with pytest.raises(ValueError, match="targets must match"):
-        tm.MultiTDAObjective(
+        tm.BroadbandTDAObjective(
             update_design=lambda _: None,
             sim_factory=lambda sources=None: None,
-            targets=[tm.PointTarget(mp.Vector3(), mp.Ez)],
-            monitor_positions=[mp.Vector3(-0.1), mp.Vector3(0.1)],
+            targets=[tm.FieldTarget(mp.Vector3(), mp.Ez)],
             t_final=1.0,
             wavelength_bands=[(0.4, 0.5), (0.5, 0.6)],
-            weights=[1.0, 1.0],
             kernel_length=9,
-            pixel_chunk=1,
             dt=0.05,
         )
 
 
-def test_multi_tda_explicit_source_settings_override_target_settings():
-    source_size = mp.Vector3(0.2, 0.3)
-    amplitude = 2.0 - 1.0j
-    obj = tm.MultiTDAObjective(
-        update_design=lambda _: None,
-        sim_factory=lambda sources=None: None,
-        targets=[
-            tm.PointTarget(
-                mp.Vector3(-0.1),
-                mp.Ex,
-                mp.Vector3(0.1, 0.0),
-                0.5,
-            ),
-            tm.PointTarget(
-                mp.Vector3(0.1),
-                mp.Ey,
-                mp.Vector3(0.0, 0.1),
-                1.5,
-            ),
-        ],
-        component=mp.Ez,
-        adjoint_source_size=source_size,
-        adjoint_source_amplitude=amplitude,
-        t_final=1.0,
-        wavelength_bands=[(0.4, 0.5), (0.5, 0.6)],
-        weights=[1.0, 1.0],
-        kernel_length=9,
-        pixel_chunk=1,
-        dt=0.05,
-    )
-
-    assert obj.target_components == (mp.Ez, mp.Ez)
-    assert obj.adjoint_source_sizes == (source_size, source_size)
-    assert obj.adjoint_source_amplitudes == (amplitude, amplitude)
-
-
-def test_multi_tda_objective_groups_forward_monitors_by_component(monkeypatch):
+def test_broadband_tda_objective_groups_forward_monitors_by_component(monkeypatch):
     class _GroupedPointMonitor:
         instances = []
 
@@ -4301,23 +3440,21 @@ def test_multi_tda_objective_groups_forward_monitors_by_component(monkeypatch):
             return _fake_indexed_transpose_stencil(self)
 
     targets = [
-        tm.PointTarget(mp.Vector3(-0.2), mp.Ex),
-        tm.PointTarget(mp.Vector3(0.0), mp.Ey),
-        tm.PointTarget(mp.Vector3(0.2), mp.Ex),
+        tm.FieldTarget(mp.Vector3(-0.2), mp.Ex),
+        tm.FieldTarget(mp.Vector3(0.0), mp.Ey),
+        tm.FieldTarget(mp.Vector3(0.2), mp.Ex),
     ]
-    obj = tm.MultiTDAObjective(
+    obj = tm.BroadbandTDAObjective(
         update_design=lambda _: None,
         sim_factory=lambda sources=None: _FakeSimulation(0.05, 8),
         targets=targets,
         t_final=7 * 0.05,
         wavelength_bands=[(0.4, 0.5), (0.5, 0.6), (0.6, 0.7)],
-        weights=[1.0, 1.0, 1.0],
         kernel_length=3,
-        pixel_chunk=1,
         dt=0.05,
     )
     monkeypatch.setattr(
-        multi_tda_module,
+        broadband_module,
         "FastPointMonitor",
         _GroupedPointMonitor,
     )
@@ -4340,8 +3477,8 @@ def test_multi_tda_objective_groups_forward_monitors_by_component(monkeypatch):
         (monitor.component, monitor.positions)
         for monitor in _GroupedPointMonitor.instances
     ] == [
-        (mp.Ex, (targets[0].position, targets[2].position)),
-        (mp.Ey, (targets[1].position,)),
+        (mp.Ex, (targets[0].positions, targets[2].positions)),
+        (mp.Ey, (targets[1].positions,)),
     ]
     assert all(monitor.sample_calls == 8 for monitor in _GroupedPointMonitor.instances)
     assert [monitor.reduce_calls for monitor in _GroupedPointMonitor.instances] == [
@@ -4355,66 +3492,30 @@ def test_multi_tda_objective_groups_forward_monitors_by_component(monkeypatch):
     )
 
 
-def test_multi_tda_objective_uses_each_target_for_adjoint_source(monkeypatch):
-    class _HeterogeneousBalancer(_FakeAdaptiveBalancer):
-        def prepare_initial_layout(
-            self,
-            simulation_spec,
-            *,
-            adjoint_source_positions,
-            adjoint_source_sizes,
-            adjoint_source_amplitudes,
-            indexed_source_mask=None,
-            forward_sources=(),
-        ):
-            self.prepared.append(simulation_spec)
-            self.prepared_indexed_masks.append(indexed_source_mask)
-            self.prepared_sources.append(
-                (
-                    tuple(adjoint_source_positions),
-                    tuple(adjoint_source_sizes),
-                    tuple(adjoint_source_amplitudes),
-                )
-            )
-            return type(
-                "SourceBoundaryDecision",
-                (),
-                {
-                    "source_sizes": tuple(adjoint_source_sizes),
-                    "source_amplitudes": tuple(adjoint_source_amplitudes),
-                },
-            )()
-
+def test_broadband_tda_objective_uses_each_target_for_adjoint_source(monkeypatch):
     targets = [
-        tm.PointTarget(
+        tm.FieldTarget(
             mp.Vector3(-0.2, 0.1),
             mp.Ex,
-            mp.Vector3(),
-            1.0,
         ),
-        tm.PointTarget(
+        tm.FieldTarget(
             mp.Vector3(0.3, -0.1),
             mp.Ey,
-            mp.Vector3(0.0, 0.2),
-            1.0,
         ),
     ]
     simulation_instance = _FakeSimulation(0.05, 8)
-    simulation = _FakeSimulationSpec(lambda sources=None: simulation_instance)
-    balancer = _HeterogeneousBalancer()
-    obj = tm.MultiTDAObjective(
+    simulation = restartable_spec(monkeypatch, lambda sources=None: simulation_instance)
+    balancer = _FakeAdaptiveBalancer()
+    obj = tm.BroadbandTDAObjective(
         update_design=lambda _: None,
         design=_make_design(),
         simulation=simulation,
         targets=targets,
         t_final=0.2,
         wavelength_bands=[(0.4, 0.5), (0.5, 0.6)],
-        weights=[1.0, 1.0],
         kernel_length=3,
-        pixel_chunk=1,
         dt=0.05,
         chunk_balancer=balancer,
-        reuse_simulation=True,
     )
     source_calls = []
 
@@ -4422,126 +3523,51 @@ def test_multi_tda_objective_uses_each_target_for_adjoint_source(monkeypatch):
         time_source,
         component,
         center,
-        size,
-        amplitude,
         indexed_stencil,
     ):
-        source_calls.append((component, center, size, amplitude, indexed_stencil))
+        source_calls.append((component, center))
         return [object()]
 
     monkeypatch.setattr(
-        multi_tda_module,
+        broadband_module,
         "_adjoint_point_sources",
         capture_source,
     )
 
     with _fake_native_path():
-        obj.evaluate(np.array([0.0]), need_gradient=True)
+        obj.evaluate(np.array([0.0]))
 
-    assert [
-        (component, center, size, amplitude)
-        for component, center, size, amplitude, _ in source_calls
-    ] == [
-        (
-            target.component,
-            target.position,
-            target.adjoint_source_size,
-            target.adjoint_source_amplitude,
-        )
-        for target in targets
-    ]
-    assert balancer.prepared_sources == [
-        (
-            tuple(target.position for target in targets),
-            tuple(target.adjoint_source_size for target in targets),
-            tuple(target.adjoint_source_amplitude for target in targets),
-        )
-    ]
-    assert balancer.prepared_indexed_masks == [(True, False)]
+    assert source_calls == [(target.component, target.positions) for target in targets]
+    assert balancer.prepared_sources == [tuple(target.positions for target in targets)]
+    assert balancer.prepared_indexed_masks == [(True, True)]
 
 
-def test_multi_tda_objective_rejects_mixed_electric_magnetic_gradient():
-    obj = tm.MultiTDAObjective(
-        update_design=lambda _: None,
-        design=_make_design(),
-        sim_factory=lambda sources=None: None,
-        targets=[
-            tm.PointTarget(mp.Vector3(-0.1), mp.Ex),
-            tm.PointTarget(mp.Vector3(0.1), mp.Hz),
-        ],
-        t_final=0.2,
-        wavelength_bands=[(0.4, 0.5), (0.5, 0.6)],
-        weights=[1.0, 1.0],
-        kernel_length=3,
-        pixel_chunk=1,
-        dt=0.05,
-    )
-
-    with pytest.raises(
-        ValueError,
-        match=(
-            "electric and magnetic components across PointTarget and "
-            "FieldRegionTarget"
-        ),
-    ):
-        obj.evaluate(np.array([0.0]), need_gradient=True)
-
-
-def test_multi_tda_flux_does_not_enable_mixed_non_flux_gradient():
-    dt = 0.05
-    obj = tm.MultiTDAObjective(
-        design=_make_design(),
-        simulation=_FakeSimulationSpec(lambda sources=None: _FluxFakeSimulation(dt, 8)),
-        targets=[
-            tm.FluxTarget(
-                (mp.Vector3(),),
-                normal=mp.Vector3(1.0),
-            ),
-            tm.PointTarget(mp.Vector3(-0.1), mp.Ex),
-            tm.PointTarget(mp.Vector3(0.1), mp.Hz),
-        ],
-        t_final=0.2,
-        wavelength_bands=[
-            (0.4, 0.5),
-            (0.5, 0.6),
-            (0.6, 0.7),
-        ],
-        weights=[1.0, 1.0, 1.0],
-        kernel_length=3,
-        pixel_chunk=1,
-        dt=dt,
-    )
-
-    with pytest.raises(ValueError, match="electric and magnetic"):
-        obj.evaluate(np.array([0.0]), need_gradient=True)
-
-
-def test_multi_tda_objective_updates_simulation_spec_with_adaptive_layout():
+def test_broadband_tda_objective_rebalances_without_mutating_input_spec(
+    monkeypatch,
+):
     dt = 0.05
     simulation_instance = _FakeSimulation(dt, 8)
-    simulation = _FakeSimulationSpec(lambda sources=None: simulation_instance)
+    simulation = restartable_spec(monkeypatch, lambda sources=None: simulation_instance)
     balancer = _FakeAdaptiveBalancer()
-    obj = tm.MultiTDAObjective(
+    obj = tm.BroadbandTDAObjective(
         update_design=lambda _: None,
         design=_make_design(),
         simulation=simulation,
         t_final=0.2,
-        monitor_positions=[mp.Vector3()],
-        component=mp.Ez,
+        targets=tm.FieldTarget(mp.Vector3(), mp.Ez),
         wavelength_bands=[(0.4, 0.5)],
-        weights=[1.0],
         kernel_length=3,
-        pixel_chunk=1,
         dt=dt,
         chunk_balancer=balancer,
-        reuse_simulation=True,
     )
 
     with _fake_native_path():
-        obj.evaluate(np.array([0.0]), need_gradient=True)
+        obj.evaluate(np.array([0.0]))
 
-    assert simulation.chunk_layout == "next-layout"
-    assert balancer.prepared == [simulation]
+    assert simulation.chunk_layout == "initial-layout"
+    (prepared,) = balancer.prepared
+    assert prepared is not simulation
+    assert prepared.chunk_layout == "next-layout"
     assert len(balancer.captured) == 1
     assert len(balancer.rebalanced) == 1
     assert balancer.captured[0][0] is balancer.rebalanced[0][0]
@@ -4552,34 +3578,14 @@ def test_multi_tda_objective_updates_simulation_spec_with_adaptive_layout():
     assert obj.last_chunk_balance == balancer.last_report
 
 
-def test_multi_tda_flux_target_updates_adaptive_layout_after_combined_adjoint():
-    class _FluxBalancer(_FakeAdaptiveBalancer):
-        def prepare_initial_layout(
-            self,
-            simulation_spec,
-            *,
-            adjoint_source_positions,
-            adjoint_source_sizes,
-            adjoint_source_amplitudes,
-            indexed_source_mask=None,
-            forward_sources=(),
-        ):
-            self.prepared.append(simulation_spec)
-            self.prepared_indexed_masks.append(indexed_source_mask)
-            return type(
-                "SourceBoundaryDecision",
-                (),
-                {
-                    "source_sizes": tuple(adjoint_source_sizes),
-                    "source_amplitudes": tuple(adjoint_source_amplitudes),
-                },
-            )()
-
+def test_broadband_flux_target_updates_adaptive_layout_after_combined_adjoint(
+    monkeypatch,
+):
     dt = 0.05
     simulation_instance = _FluxFakeSimulation(dt, 8)
-    simulation = _FakeSimulationSpec(lambda sources=None: simulation_instance)
-    balancer = _FluxBalancer()
-    obj = tm.MultiTDAObjective(
+    simulation = restartable_spec(monkeypatch, lambda sources=None: simulation_instance)
+    balancer = _FakeAdaptiveBalancer()
+    obj = tm.BroadbandTDAObjective(
         design=_make_design(),
         simulation=simulation,
         targets=[
@@ -4590,83 +3596,21 @@ def test_multi_tda_flux_target_updates_adaptive_layout_after_combined_adjoint():
         ],
         t_final=0.2,
         wavelength_bands=[(0.4, 0.5)],
-        weights=[1.0],
         kernel_length=3,
-        pixel_chunk=1,
         dt=dt,
         chunk_balancer=balancer,
-        reuse_simulation=True,
     )
 
     with _fake_native_path():
-        obj.evaluate(np.array([0.0]), need_gradient=True)
+        obj.evaluate(np.array([0.0]))
 
-    assert simulation.chunk_layout == "next-layout"
-    assert balancer.prepared == [simulation]
+    assert simulation.chunk_layout == "initial-layout"
+    (prepared,) = balancer.prepared
+    assert prepared is not simulation
+    assert prepared.chunk_layout == "next-layout"
     assert balancer.prepared_indexed_masks == [(True, True, True, True)]
     assert len(balancer.captured) == 1
     assert len(balancer.rebalanced) == 1
     assert balancer.rebalanced[0][3] == (balancer.captured[0][1],)
     assert simulation_instance.fields.reset_timer_calls == 1
     assert obj.last_chunk_balance == balancer.last_report
-
-
-def test_multi_tda_objective_uses_per_target_effective_adjoint_sources():
-    dt = 0.05
-    simulation_instance = _FakeSimulation(dt, 8)
-    simulation = _FakeSimulationSpec(lambda sources=None: simulation_instance)
-    positions = [mp.Vector3(-0.1, 0.0), mp.Vector3(0.2, 0.1)]
-    effective_sizes = (
-        mp.Vector3(0.2, 0.0),
-        mp.Vector3(0.0, 0.3),
-    )
-    base_amplitude = 1.0
-    effective_amplitudes = (5.0 + 1.0j, 7.0 - 2.0j)
-    decision = type(
-        "SourceBoundaryDecision",
-        (),
-        {
-            "source_sizes": effective_sizes,
-            "source_amplitudes": effective_amplitudes,
-        },
-    )()
-    balancer = _FakeAdaptiveBalancer(decision, source_boundary_mode="finite")
-    obj = tm.MultiTDAObjective(
-        update_design=lambda _: None,
-        design=_make_design(),
-        simulation=simulation,
-        t_final=0.2,
-        monitor_positions=positions,
-        component=mp.Ez,
-        wavelength_bands=[(0.4, 0.5), (0.5, 0.6)],
-        weights=[1.0, 1.0],
-        kernel_length=3,
-        pixel_chunk=1,
-        adjoint_source_size=mp.Vector3(),
-        adjoint_source_amplitude=base_amplitude,
-        dt=dt,
-        chunk_balancer=balancer,
-        reuse_simulation=True,
-    )
-
-    with _fake_native_path():
-        obj.evaluate(np.array([0.0]), need_gradient=True)
-
-    assert obj.last_source_boundary_decision is decision
-    assert len(simulation_instance.changed_sources) == 1
-    sources = simulation_instance.changed_sources[0]
-    assert len(sources) == 2
-    for source, position, source_size, source_amplitude in zip(
-        sources,
-        positions,
-        effective_sizes,
-        effective_amplitudes,
-    ):
-        assert source.center == position
-        assert source.size == source_size
-        assert source.amplitude == source_amplitude
-    assert obj.adjoint_source_size == mp.Vector3()
-    assert obj.adjoint_source_amplitude == base_amplitude
-    assert balancer.prepared_sources == [
-        (tuple(positions), mp.Vector3(), base_amplitude)
-    ]

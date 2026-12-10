@@ -6,6 +6,7 @@ import tama_m as tm
 import tama_m.objectives as objectives_module
 import tama_m.tda_objective as tda_module
 from _objective_test_helpers import (
+    restartable_spec,
     _FakeFields,
     _fake_indexed_transpose_stencil,
     _run_fake_adjoint_loop,
@@ -40,26 +41,12 @@ class _OneSampleSimulation:
         pass
 
 
-class _FakeDesign:
-    def __init__(
-        self,
-        shape=(4, 1),
-        material_factor=2.0,
-        is_cylindrical=False,
-    ):
-        self.shape = shape
-        self.dimensions = len(shape)
-        self.material_factor = material_factor
-        self.is_cylindrical = is_cylindrical
-        self.material_grid = mp.MaterialGrid(
-            mp.Vector3(1, 1),
-            mp.Medium(epsilon=1),
-            mp.Medium(epsilon=1 + material_factor),
-        )
-        self.updates = []
-
-    def update_weights(self, values):
-        self.updates.append(np.array(values, copy=True))
+def _design_block(shape=(4, 1), is_cylindrical=False):
+    nr, n2 = shape
+    size = mp.Vector3(1, 0, 1) if is_cylindrical else mp.Vector3(1, 1)
+    counts = mp.Vector3(nr, 1, n2) if is_cylindrical else mp.Vector3(nr, n2)
+    grid = mp.MaterialGrid(counts, mp.Medium(epsilon=1), mp.Medium(epsilon=3))
+    return mp.Block(center=mp.Vector3(0.5), size=size, material=grid)
 
 
 class _MultiSampleSimulation:
@@ -157,6 +144,9 @@ class _FakeSimulationSpec:
         self.resolution = 10
         self.chunk_layout = "initial-layout"
         self.dimensions = dimensions
+        self.cell_size = (
+            mp.Vector3(2, 0, 2) if dimensions == mp.CYLINDRICAL else mp.Vector3(2, 2)
+        )
         self.m = m
         self.make_calls = []
 
@@ -175,7 +165,7 @@ class _FakeSimulationSpec:
 
 
 class _FakeAdaptiveBalancer:
-    def __init__(self, source_boundary_decision=None, source_boundary_mode="auto"):
+    def __init__(self):
         self.prepared = []
         self.prepared_forward_sources = []
         self.prepared_sources = []
@@ -183,8 +173,6 @@ class _FakeAdaptiveBalancer:
         self.captured = []
         self.rebalanced = []
         self.last_report = {"applied": True}
-        self.source_boundary_decision = source_boundary_decision
-        self.source_boundary_mode = source_boundary_mode
 
     def prepare_initial_layout(
         self,
@@ -192,48 +180,13 @@ class _FakeAdaptiveBalancer:
         *,
         forward_sources=(),
         adjoint_source_positions,
-        adjoint_source_size=None,
-        adjoint_source_amplitude=1.0,
-        adjoint_source_sizes=None,
-        adjoint_source_amplitudes=None,
         indexed_source_mask=None,
     ):
         self.prepared.append(simulation_spec)
         self.prepared_forward_sources.append(forward_sources)
         self.prepared_indexed_masks.append(indexed_source_mask)
-        if adjoint_source_sizes is None:
-            adjoint_source_sizes = (adjoint_source_size,) * len(
-                adjoint_source_positions
-            )
-        if adjoint_source_amplitudes is None:
-            adjoint_source_amplitudes = (adjoint_source_amplitude,) * len(
-                adjoint_source_positions
-            )
-        self.prepared_sources.append(
-            (
-                tuple(adjoint_source_positions),
-                (
-                    adjoint_source_sizes
-                    if len(adjoint_source_positions) > 1
-                    else adjoint_source_sizes[0]
-                ),
-                (
-                    adjoint_source_amplitudes
-                    if len(adjoint_source_positions) > 1
-                    else adjoint_source_amplitudes[0]
-                ),
-            )
-        )
-        if self.source_boundary_decision is not None:
-            return self.source_boundary_decision
-        return type(
-            "SourceBoundaryDecision",
-            (),
-            {
-                "source_sizes": tuple(adjoint_source_sizes),
-                "source_amplitudes": tuple(adjoint_source_amplitudes),
-            },
-        )()
+        self.prepared_sources.append(tuple(adjoint_source_positions))
+        return None
 
     def capture_timing(self, sim):
         timing = ("timing", len(self.captured))
@@ -382,15 +335,14 @@ class _DeferredPointMonitor:
 
 
 def _make_minimal_tda(**kwargs):
-    design = _FakeDesign()
+    design = _design_block()
     params = dict(
         design=design,
         t_final=0.6,
         sim_factory=lambda sources=None: _ReusableSimulation(0.1, 6),
-        monitor_position=mp.Vector3(),
-        component=mp.Ez,
+        target=tm.FieldTarget(mp.Vector3(), mp.Ez),
         dt=0.1,
-        fom_fn=lambda history, dt: float(np.sum(np.abs(history) ** 2) * dt),
+        objective=lambda history, dt: float(np.sum(np.abs(history) ** 2) * dt),
         adjoint_signal_fn=lambda history, dt: np.ones_like(
             history,
             dtype=np.complex128,
@@ -413,37 +365,46 @@ def test_tda_requires_positive_finite_t_final(t_final):
 
 
 def test_tda_requires_fom_for_manual_adjoint_signal():
-    with pytest.raises(ValueError, match="adjoint_signal_fn requires fom_fn"):
+    with pytest.raises(ValueError, match="adjoint_signal_fn requires objective"):
         _make_minimal_tda(
-            fom_fn=None,
+            objective=None,
             adjoint_signal_fn=lambda history, dt: np.ones_like(history),
         )
 
 
+@pytest.mark.parametrize("need_gradient", [False, True])
+def test_tda_rejects_one_element_vector_objective(monkeypatch, need_gradient):
+    _install_fake_native_backend(monkeypatch)
+    obj = _make_minimal_tda(
+        objective=lambda field, dt: field[:1], adjoint_signal_fn=None
+    )
+    with pytest.raises(ValueError, match="scalar"):
+        obj.evaluate(np.zeros(4), need_gradient=need_gradient)
+
+
 def test_tda_rejects_manual_adjoint_signal_assigned_after_default_fom():
-    obj = _make_minimal_tda(fom_fn=None, adjoint_signal_fn=None)
+    obj = _make_minimal_tda(objective=None, adjoint_signal_fn=None)
     obj.adjoint_signal_fn = lambda history, dt: np.ones_like(history)
 
-    with pytest.raises(ValueError, match="adjoint_signal_fn requires fom_fn"):
-        obj.evaluate(np.zeros(4), need_gradient=True)
+    with pytest.raises(ValueError, match="adjoint_signal_fn requires objective"):
+        obj.evaluate(np.zeros(4))
 
 
 def test_tda_rejects_fom_removed_after_manual_adjoint_signal():
     obj = _make_minimal_tda()
-    obj.fom_fn = None
+    obj.objective = None
 
-    with pytest.raises(ValueError, match="adjoint_signal_fn requires fom_fn"):
-        obj.evaluate(np.zeros(4), need_gradient=True)
+    with pytest.raises(ValueError, match="adjoint_signal_fn requires objective"):
+        obj.evaluate(np.zeros(4))
 
 
-def test_tda_field_region_value_uses_spatial_shape_and_weights(monkeypatch):
+def test_tda_field_region_custom_objective_weights_samples(monkeypatch):
     _install_fake_native_backend(monkeypatch)
     positions = (mp.Vector3(-0.2), mp.Vector3(0.2))
-    target = tm.FieldRegionTarget(
+    target = tm.FieldTarget(
         positions,
         mp.Ez,
         sample_shape=(1, 2),
-        spatial_weights=(1.0, 3.0),
     )
     obj = tm.TDAObjective(
         update_design=lambda values: None,
@@ -451,6 +412,7 @@ def test_tda_field_region_value_uses_spatial_shape_and_weights(monkeypatch):
         sim_factory=lambda sources=None: _MultiSampleSimulation(0.1, 6),
         target=target,
         dt=0.1,
+        objective=lambda field, dt: 0.5 * dt * np.sum(np.abs(field) ** 2 * [1.0, 3.0]),
     )
 
     value, gradient = obj.evaluate(np.zeros(1), need_gradient=False)
@@ -469,17 +431,16 @@ def test_tda_field_region_value_uses_spatial_shape_and_weights(monkeypatch):
 def test_tda_field_region_builds_point_specific_indexed_sources(monkeypatch):
     _install_fake_native_backend(monkeypatch)
     positions = (mp.Vector3(-0.2), mp.Vector3(0.2))
-    target = tm.FieldRegionTarget(
+    target = tm.FieldTarget(
         positions,
         mp.Ez,
         sample_shape=(2,),
-        adjoint_source_amplitude=1.0,
     )
     simulation = _FakeSimulationSpec(lambda sources=None: _ReusableSimulation(0.1, 6))
     balancer = _FakeAdaptiveBalancer()
     callback_shapes = []
 
-    def fom_fn(history, dt):
+    def objective(history, dt):
         callback_shapes.append(history.shape)
         return float(np.sum(np.abs(history) ** 2) * dt)
 
@@ -493,21 +454,21 @@ def test_tda_field_region_builds_point_specific_indexed_sources(monkeypatch):
         )
 
     obj = tm.TDAObjective(
-        design=_FakeDesign(),
+        design=_design_block(),
         simulation=simulation,
         target=target,
         t_final=0.6,
         dt=0.1,
-        fom_fn=fom_fn,
+        objective=objective,
         adjoint_signal_fn=adjoint_signal_fn,
         chunk_balancer=balancer,
     )
 
-    obj.evaluate(np.zeros(4), need_gradient=True)
+    obj.evaluate(np.zeros(4))
 
     assert callback_shapes == [(6, 2), (6, 2)]
     assert balancer.prepared_indexed_masks == [(True, True)]
-    assert balancer.prepared_sources[0][0] == positions
+    assert balancer.prepared_sources[0] == positions
     sources = simulation.make_calls[1]
     assert len(sources) == 2
     assert all(isinstance(source, mp.IndexedSource) for source in sources)
@@ -515,12 +476,12 @@ def test_tda_field_region_builds_point_specific_indexed_sources(monkeypatch):
 
 
 def test_tda_field_region_gradient_requires_simulation_spec():
-    target = tm.FieldRegionTarget(
+    target = tm.FieldTarget(
         (mp.Vector3(-0.2), mp.Vector3(0.2)),
         mp.Ez,
     )
     obj = tm.TDAObjective(
-        design=_FakeDesign(),
+        design=_design_block(),
         t_final=0.6,
         sim_factory=lambda sources=None: _ReusableSimulation(0.1, 6),
         target=target,
@@ -528,13 +489,13 @@ def test_tda_field_region_gradient_requires_simulation_spec():
     )
 
     with pytest.raises(ValueError, match="requires simulation=SimulationSpec"):
-        obj.evaluate(np.zeros(4), need_gradient=True)
+        obj.evaluate(np.zeros(4))
 
 
-def test_tda_field_region_rejects_legacy_target_overrides():
-    target = tm.FieldRegionTarget((mp.Vector3(),), mp.Ez)
+def test_tda_field_region_rejects_explicit_target_overrides():
+    target = tm.FieldTarget((mp.Vector3(),), mp.Ez)
 
-    with pytest.raises(ValueError, match="legacy target arguments"):
+    with pytest.raises(TypeError, match="monitor_position"):
         tm.TDAObjective(
             update_design=lambda values: None,
             t_final=0.6,
@@ -554,7 +515,7 @@ def test_tda_flux_target_value_exposes_total_power_history(monkeypatch):
     )
     callback_shapes = []
 
-    def fom_fn(power, dt):
+    def objective(power, dt):
         callback_shapes.append(power.shape)
         return np.sum(power) * dt
 
@@ -564,7 +525,7 @@ def test_tda_flux_target_value_exposes_total_power_history(monkeypatch):
         sim_factory=lambda sources=None: _FluxSampleSimulation(0.1, 6),
         target=target,
         dt=0.1,
-        fom_fn=fom_fn,
+        objective=objective,
     )
 
     value, gradient = obj.evaluate(np.zeros(1), need_gradient=False)
@@ -589,7 +550,7 @@ def test_tda_flux_target_combines_electric_and_magnetic_adjoint_sources(
     simulation = _FakeSimulationSpec(lambda sources=None: _FluxSampleSimulation(0.1, 6))
     callback_shapes = []
 
-    def fom_fn(power, dt):
+    def objective(power, dt):
         callback_shapes.append(power.shape)
         return np.sum(power) * dt
 
@@ -598,7 +559,7 @@ def test_tda_flux_target_combines_electric_and_magnetic_adjoint_sources(
         return np.ones_like(power)
 
     obj = tm.TDAObjective(
-        design=_FakeDesign(),
+        design=_design_block(),
         simulation=simulation,
         target=tm.FluxTarget(
             (mp.Vector3(),),
@@ -606,11 +567,11 @@ def test_tda_flux_target_combines_electric_and_magnetic_adjoint_sources(
         ),
         t_final=0.6,
         dt=0.1,
-        fom_fn=fom_fn,
+        objective=objective,
         adjoint_signal_fn=adjoint_signal_fn,
     )
 
-    _, gradient = obj.evaluate(np.zeros(4), need_gradient=True)
+    _, gradient = obj.evaluate(np.zeros(4))
 
     assert callback_shapes == [(5,), (5,)]
     assert obj.gradient_components == (mp.Ex, mp.Ey, mp.Ez)
@@ -649,9 +610,9 @@ def test_tda_flux_target_combines_electric_and_magnetic_adjoint_sources(
 def test_tda_flux_target_reuses_simulation_for_combined_adjoint(monkeypatch):
     _install_fake_native_backend(monkeypatch)
     simulation_instance = _ReusableFluxSimulation(0.1, 6)
-    simulation = _FakeSimulationSpec(lambda sources=None: simulation_instance)
+    simulation = restartable_spec(monkeypatch, lambda sources=None: simulation_instance)
     obj = tm.TDAObjective(
-        design=_FakeDesign(),
+        design=_design_block(),
         simulation=simulation,
         target=tm.FluxTarget(
             (mp.Vector3(),),
@@ -659,10 +620,9 @@ def test_tda_flux_target_reuses_simulation_for_combined_adjoint(monkeypatch):
         ),
         t_final=0.6,
         dt=0.1,
-        reuse_simulation=True,
     )
 
-    _, gradient = obj.evaluate(np.zeros(4), need_gradient=True)
+    _, gradient = obj.evaluate(np.zeros(4))
 
     assert simulation.make_calls == [None]
     assert simulation_instance.events == [
@@ -684,7 +644,7 @@ def test_tda_flux_target_balances_all_indexed_component_sources(
     simulation = _FakeSimulationSpec(lambda sources=None: _FluxSampleSimulation(0.1, 6))
     balancer = _FakeAdaptiveBalancer()
     obj = tm.TDAObjective(
-        design=_FakeDesign(),
+        design=_design_block(),
         simulation=simulation,
         target=tm.FluxTarget(
             (mp.Vector3(),),
@@ -695,19 +655,20 @@ def test_tda_flux_target_balances_all_indexed_component_sources(
         chunk_balancer=balancer,
     )
 
-    obj.evaluate(np.zeros(4), need_gradient=True)
+    obj.evaluate(np.zeros(4))
 
     assert balancer.prepared_indexed_masks == [(True, True, True, True)]
-    assert len(balancer.prepared_sources[0][0]) == 4
+    assert len(balancer.prepared_sources[0]) == 4
     assert len(balancer.captured) == 1
     assert len(balancer.rebalanced) == 1
     assert len(balancer.rebalanced[0][3]) == 1
-    assert simulation.chunk_layout == "next-layout"
+    assert simulation.chunk_layout == "initial-layout"
+    assert balancer.prepared[0].chunk_layout == "next-layout"
 
 
 def test_tda_flux_target_gradient_requires_simulation_spec():
     obj = tm.TDAObjective(
-        design=_FakeDesign(),
+        design=_design_block(),
         t_final=0.6,
         sim_factory=lambda sources=None: _FluxSampleSimulation(0.1, 6),
         target=tm.FluxTarget(
@@ -718,13 +679,13 @@ def test_tda_flux_target_gradient_requires_simulation_spec():
     )
 
     with pytest.raises(ValueError, match="requires simulation=SimulationSpec"):
-        obj.evaluate(np.zeros(4), need_gradient=True)
+        obj.evaluate(np.zeros(4))
 
 
 def test_tda_flux_target_rejects_out_of_plane_2d_normal():
     with pytest.raises(ValueError, match="x-y plane"):
         tm.TDAObjective(
-            design=_FakeDesign(),
+            design=_design_block(),
             simulation=_FakeSimulationSpec(
                 lambda sources=None: _FluxSampleSimulation(0.1, 6)
             ),
@@ -923,7 +884,7 @@ def test_tda_surface_value_rejects_runtime_coordinate_metadata_mismatch():
     simulation.is_cylindrical = True
     simulation.m = 0
     obj = tm.TDAObjective(
-        design=_FakeDesign(is_cylindrical=False),
+        design=_design_block(is_cylindrical=False),
         sim_factory=lambda sources=None: simulation,
         target=tm.FluxTarget(
             (mp.Vector3(0.5),),
@@ -937,22 +898,6 @@ def test_tda_surface_value_rejects_runtime_coordinate_metadata_mismatch():
         obj.evaluate(np.zeros(4), need_gradient=False)
 
     assert simulation.events == ["reset_meep"]
-
-
-def test_tda_flux_target_rejects_finite_source_fallback():
-    with pytest.raises(ValueError, match="source_boundary_mode='finite'"):
-        tm.TDAObjective(
-            design=_FakeDesign(),
-            simulation=_FakeSimulationSpec(
-                lambda sources=None: _FluxSampleSimulation(0.1, 6)
-            ),
-            target=tm.FluxTarget(
-                (mp.Vector3(),),
-                normal=mp.Vector3(1.0),
-            ),
-            t_final=0.6,
-            chunk_balancer=_FakeAdaptiveBalancer(source_boundary_mode="finite"),
-        )
 
 
 @pytest.mark.parametrize(
@@ -1011,7 +956,7 @@ def test_tda_objective_rejects_unsupported_symmetries_before_adjoint_run(monkeyp
     )
 
     with pytest.raises(ValueError, match="supports only mp.Mirror"):
-        objective.evaluate(np.zeros(4), need_gradient=True)
+        objective.evaluate(np.zeros(4))
 
     assert forward.events.count("run") == 1
     assert "run" not in adjoint.events
@@ -1023,67 +968,42 @@ def test_tda_objective_constructor_is_keyword_only():
         tm.TDAObjective(lambda _: None)
 
 
-def test_tda_objective_simulation_reuse_is_opt_in(monkeypatch):
+@pytest.mark.parametrize("setup", ["custom_factory", "material_callback"])
+def test_tda_creates_distinct_simulations(monkeypatch, setup):
     _install_fake_native_backend(monkeypatch)
-    simulation_instances = []
+    instances = []
 
-    def make_simulation(sources=None):
-        simulation_instance = _ReusableSimulation(0.1, 6)
-        simulation_instances.append(simulation_instance)
-        return simulation_instance
+    def make(sources=None):
+        sim = _ReusableSimulation(0.1, 6)
+        instances.append(sim)
+        return sim
 
-    simulation = _FakeSimulationSpec(make_simulation)
-    default_obj = _make_minimal_tda(
-        sim_factory=None,
-        simulation=simulation,
-    )
-    reused_obj = _make_minimal_tda(
-        sim_factory=None,
-        simulation=simulation,
-        reuse_simulation=True,
-    )
-
-    assert default_obj.reuse_simulation is False
-    assert default_obj._reuse_simulation_for_adjoint is False
-    assert reused_obj.reuse_simulation is True
-    assert reused_obj._reuse_simulation_for_adjoint is True
-
-    default_obj.evaluate(np.zeros(4), need_gradient=True)
-
-    assert len(simulation.make_calls) == 2
-    assert simulation.make_calls[0] is None
-    assert len(simulation.make_calls[1]) == 1
-    assert isinstance(simulation.make_calls[1][0], mp.IndexedSource)
-    assert simulation_instances[0].events == ["run", "reset_meep"]
-    assert simulation_instances[1].events == ["run", "reset_meep"]
-
-    try:
-        _make_minimal_tda(reuse_simulation=True)
-    except ValueError as exc:
-        assert "SimulationSpec.make" in str(exc)
+    if setup == "custom_factory":
+        objective = _make_minimal_tda(sim_factory=make)
     else:
-        raise AssertionError("expected SimulationSpec requirement")
+        spec = restartable_spec(monkeypatch, make)
+        spec.geometry = [mp.Block(size=mp.Vector3(1, 1), material=lambda p: mp.air)]
+        objective = _make_minimal_tda(sim_factory=None, simulation=spec)
+    objective.evaluate(np.zeros(4))
 
-    for invalid_reuse in (1, "false"):
-        try:
-            _make_minimal_tda(reuse_simulation=invalid_reuse)
-        except ValueError as exc:
-            assert "boolean" in str(exc)
-        else:
-            raise AssertionError("expected boolean requirement")
+    assert len(instances) == 2
+    assert instances[0] is not instances[1]
+    assert all(sim.events == ["run", "reset_meep"] for sim in instances)
 
 
-def test_tda_objective_reuses_simulation_spec_for_adjoint_run(monkeypatch):
+@pytest.mark.parametrize("pass_bound_method", [False, True])
+def test_tda_objective_reuses_simulation_spec_for_adjoint_run(
+    monkeypatch, pass_bound_method
+):
     _install_fake_native_backend(monkeypatch)
     simulation_instance = _ReusableSimulation(0.1, 6)
-    simulation = _FakeSimulationSpec(lambda sources=None: simulation_instance)
-    obj = _make_minimal_tda(
-        sim_factory=None,
-        simulation=simulation,
-        reuse_simulation=True,
-    )
+    simulation = restartable_spec(monkeypatch, lambda sources=None: simulation_instance)
+    if pass_bound_method:
+        obj = _make_minimal_tda(sim_factory=simulation.make)
+    else:
+        obj = _make_minimal_tda(sim_factory=None, simulation=simulation)
 
-    _, gradient = obj.evaluate(np.zeros(4), need_gradient=True)
+    _, gradient = obj.evaluate(np.zeros(4))
 
     assert simulation.make_calls == [None]
     assert simulation_instance.events == [
@@ -1111,7 +1031,7 @@ def test_tda_objective_keeps_geometric_source_for_arbitrary_factory(monkeypatch)
         return _ReusableSimulation(0.1, 6)
 
     obj = _make_minimal_tda(sim_factory=make_simulation)
-    obj.evaluate(np.zeros(4), need_gradient=True)
+    obj.evaluate(np.zeros(4))
 
     assert source_calls[0] is None
     assert len(source_calls[1]) == 1
@@ -1134,13 +1054,13 @@ def test_tda_cylindrical_separate_adjoint_uses_negative_forward_mode(monkeypatch
         m=1,
     )
     obj = _make_minimal_tda(
-        design=_FakeDesign(is_cylindrical=True),
+        design=_design_block(is_cylindrical=True),
         sim_factory=None,
         simulation=simulation,
-        component=mp.Hp,
+        target=tm.FieldTarget(mp.Vector3(), mp.Hp),
     )
 
-    obj.evaluate(np.zeros(4), need_gradient=True)
+    obj.evaluate(np.zeros(4))
 
     assert obj.gradient_components == (mp.Er, mp.Ep, mp.Ez)
     assert simulation.make_calls[0] is None
@@ -1174,10 +1094,10 @@ def test_tda_cylindrical_gradient_components_follow_mode_polarization(
     )
 
     obj = _make_minimal_tda(
-        design=_FakeDesign(is_cylindrical=True),
+        design=_design_block(is_cylindrical=True),
         sim_factory=None,
         simulation=simulation,
-        component=component,
+        target=tm.FieldTarget(mp.Vector3(), component),
     )
 
     expected = m0_components if forward_mode == 0 else (mp.Er, mp.Ep, mp.Ez)
@@ -1191,21 +1111,20 @@ def test_tda_cylindrical_reuse_flips_mode(
 ):
     _install_fake_native_backend(monkeypatch)
     simulation_instance = _ReusableSimulation(0.1, 6)
-    simulation = _FakeSimulationSpec(
+    simulation = restartable_spec(
+        monkeypatch,
         lambda sources=None: simulation_instance,
         dimensions=mp.CYLINDRICAL,
         m=forward_mode,
     )
     obj = _make_minimal_tda(
-        design=_FakeDesign(is_cylindrical=True),
+        design=_design_block(is_cylindrical=True),
         sim_factory=None,
         simulation=simulation,
-        monitor_position=mp.Vector3(0.5, 0.0, 0.0),
-        component=mp.Hr,
-        reuse_simulation=True,
+        target=tm.FieldTarget(mp.Vector3(0.5, 0.0, 0.0), mp.Hr),
     )
 
-    obj.evaluate(np.zeros(4), need_gradient=True)
+    obj.evaluate(np.zeros(4))
 
     assert simulation.make_calls == [None]
     assert simulation_instance.events == [
@@ -1236,7 +1155,7 @@ def test_tda_rejects_custom_cylindrical_gradient_factory(monkeypatch):
         ValueError,
         match="requires simulation=SimulationSpec",
     ):
-        obj.evaluate(np.zeros(4), need_gradient=True)
+        obj.evaluate(np.zeros(4))
 
 
 def test_tda_rejects_cylindrical_spec_with_cartesian_design():
@@ -1246,7 +1165,7 @@ def test_tda_rejects_cylindrical_spec_with_cartesian_design():
         m=0,
     )
 
-    with pytest.raises(ValueError, match="coordinate system must match"):
+    with pytest.raises(ValueError, match="positive finite size"):
         _make_minimal_tda(
             sim_factory=None,
             simulation=simulation,
@@ -1262,7 +1181,7 @@ def test_tda_accepts_cylindrical_adaptive_chunk_balancing():
     balancer = _FakeAdaptiveBalancer()
 
     objective = _make_minimal_tda(
-        design=_FakeDesign(is_cylindrical=True),
+        design=_design_block(is_cylindrical=True),
         sim_factory=None,
         simulation=simulation,
         chunk_balancer=balancer,
@@ -1287,10 +1206,7 @@ def test_tda_auto_chunk_balancer_requires_direct_unpartitioned_simulation_spec(
         make_balancer,
     )
 
-    automatic_spec = tm.SimulationSpec(
-        cell_size=mp.Vector3(1.0, 1.0),
-        dimensions=2,
-    )
+    automatic_spec = tm.SimulationSpec(cell_size=mp.Vector3(1.0, 1.0))
     automatic = _make_minimal_tda(
         sim_factory=None,
         simulation=automatic_spec,
@@ -1299,16 +1215,12 @@ def test_tda_auto_chunk_balancer_requires_direct_unpartitioned_simulation_spec(
         sim_factory=None,
         simulation=tm.SimulationSpec(
             cell_size=mp.Vector3(1.0, 1.0),
-            dimensions=2,
             chunk_layout="fixed-layout",
         ),
     )
     opted_out = _make_minimal_tda(
         sim_factory=None,
-        simulation=tm.SimulationSpec(
-            cell_size=mp.Vector3(1.0, 1.0),
-            dimensions=2,
-        ),
+        simulation=tm.SimulationSpec(cell_size=mp.Vector3(1.0, 1.0)),
         chunk_balancer=None,
     )
     fake_spec = _make_minimal_tda(
@@ -1357,7 +1269,6 @@ def test_tda_auto_balancer_resolves_forward_sources_once_per_evaluation(
     simulation = tm.SimulationSpec(
         cell_size=mp.Vector3(1.0, 1.0),
         sources=resolve_sources,
-        dimensions=2,
     )
 
     def make_simulation(sources=None, *, m=None):
@@ -1373,7 +1284,7 @@ def test_tda_auto_balancer_resolves_forward_sources_once_per_evaluation(
     objective.evaluate(np.zeros(4), need_gradient=False)
     assert balancer.captured == []
     assert balancer.rebalanced == []
-    objective.evaluate(np.zeros(4), need_gradient=True)
+    objective.evaluate(np.zeros(4))
 
     assert len(resolve_calls) == 2
     assert balancer.prepared_forward_sources == [
@@ -1392,12 +1303,12 @@ def test_tda_auto_balancer_resolves_forward_sources_once_per_evaluation(
     ("target", "factory", "indexed_source_count"),
     (
         (
-            tm.PointTarget(mp.Vector3(), mp.Ez),
+            tm.FieldTarget(mp.Vector3(), mp.Ez),
             lambda sources=None: _MultiSampleSimulation(0.1, 6),
             1,
         ),
         (
-            tm.FieldRegionTarget(
+            tm.FieldTarget(
                 (mp.Vector3(-0.2), mp.Vector3(0.2)),
                 mp.Ez,
             ),
@@ -1424,7 +1335,7 @@ def test_tda_value_then_gradient_keeps_balancer_source_signature(
     simulation = _FakeSimulationSpec(factory)
     balancer = _FakeAdaptiveBalancer()
     objective = tm.TDAObjective(
-        design=_FakeDesign(),
+        design=_design_block(),
         simulation=simulation,
         target=target,
         t_final=0.6,
@@ -1435,7 +1346,7 @@ def test_tda_value_then_gradient_keeps_balancer_source_signature(
     objective.evaluate(np.zeros(4), need_gradient=False)
     assert balancer.captured == []
     assert balancer.rebalanced == []
-    objective.evaluate(np.zeros(4), need_gradient=True)
+    objective.evaluate(np.zeros(4))
 
     expected_mask = (True,) * indexed_source_count
     assert balancer.prepared_indexed_masks == [expected_mask, expected_mask]
@@ -1444,15 +1355,14 @@ def test_tda_value_then_gradient_keeps_balancer_source_signature(
     assert len(balancer.rebalanced) == 1
 
 
-def test_tda_objective_value_only_reuse_resets_without_restart():
+def test_tda_objective_value_only_reuse_resets_without_restart(monkeypatch):
     simulation_instance = _ReusableSimulation(0.1, 6)
-    simulation = _FakeSimulationSpec(lambda sources=None: simulation_instance)
+    simulation = restartable_spec(monkeypatch, lambda sources=None: simulation_instance)
     obj = _make_minimal_tda(
         design=None,
         update_design=lambda _: None,
         sim_factory=None,
         simulation=simulation,
-        reuse_simulation=True,
     )
 
     original_monitor = tda_module.FastPointMonitor
@@ -1467,10 +1377,10 @@ def test_tda_objective_value_only_reuse_resets_without_restart():
     assert simulation_instance.events == ["run", "reset_meep"]
 
 
-@pytest.mark.parametrize("reuse_simulation", [False, True])
+@pytest.mark.parametrize("use_spec", [False, True])
 @pytest.mark.parametrize("need_gradient, collection_limit", [(False, 2), (True, 3)])
 def test_tda_objective_collects_only_at_resource_transitions(
-    monkeypatch, reuse_simulation, need_gradient, collection_limit
+    monkeypatch, use_spec, need_gradient, collection_limit
 ):
     _install_fake_native_backend(monkeypatch)
     simulations = []
@@ -1493,9 +1403,8 @@ def test_tda_objective_collects_only_at_resource_transitions(
 
     monkeypatch.setattr(tda_module.gc, "collect", record_collection)
     obj = _make_minimal_tda(
-        sim_factory=None,
-        simulation=_FakeSimulationSpec(make_simulation),
-        reuse_simulation=reuse_simulation,
+        sim_factory=None if use_spec else make_simulation,
+        simulation=restartable_spec(monkeypatch, make_simulation) if use_spec else None,
     )
 
     value, gradient = obj.evaluate(np.zeros(4), need_gradient=need_gradient)
@@ -1527,15 +1436,14 @@ def test_tda_objective_cleans_reused_simulation_when_run_raises(
             _MultiSampleSimulation.run(self, callback, until)
 
     simulation_instance = _FailingAdjointSimulation(0.1, 6)
-    simulation = _FakeSimulationSpec(lambda sources=None: simulation_instance)
+    simulation = restartable_spec(monkeypatch, lambda sources=None: simulation_instance)
     obj = _make_minimal_tda(
         sim_factory=None,
         simulation=simulation,
-        reuse_simulation=True,
     )
 
     try:
-        obj.evaluate(np.zeros(4), need_gradient=True)
+        obj.evaluate(np.zeros(4))
     except RuntimeError as exc:
         assert "simulation failed" in str(exc)
     else:
@@ -1563,8 +1471,7 @@ def test_tda_objective_prefers_meep_fields_dt_over_resolution_fallback():
         update_design=lambda _: None,
         t_final=1.0,
         sim_factory=lambda sources=None: _FakeSimulation(0.03125),
-        monitor_position=mp.Vector3(),
-        component=mp.Ez,
+        target=tm.FieldTarget(mp.Vector3(), mp.Ez),
         resolution=10,
     )
 
@@ -1576,8 +1483,7 @@ def test_tda_objective_validates_explicit_dt_against_meep_fields_dt():
         update_design=lambda _: None,
         t_final=1.0,
         sim_factory=lambda sources=None: _FakeSimulation(0.03125),
-        monitor_position=mp.Vector3(),
-        component=mp.Ez,
+        target=tm.FieldTarget(mp.Vector3(), mp.Ez),
         dt=0.03125,
     )
 
@@ -1591,16 +1497,15 @@ def test_tda_objective_resolves_nyquist_interval_and_accumulates_full_rate(
 ):
     _install_fake_native_backend(monkeypatch)
     obj = tm.TDAObjective(
-        design=_FakeDesign(),
+        design=_design_block(),
         t_final=0.8,
         sim_factory=lambda sources=None: _MultiSampleSimulation(0.1, 10),
-        monitor_position=mp.Vector3(),
-        component=mp.Ez,
+        target=tm.FieldTarget(mp.Vector3(), mp.Ez),
         dt=0.1,
         max_frequency=1.5,
         reconstruction_window="hann",
         reconstruction_half_width=8,
-        fom_fn=lambda monitor_history, dt: float(
+        objective=lambda monitor_history, dt: float(
             np.sum(np.abs(monitor_history) ** 2) * dt
         ),
         adjoint_signal_fn=lambda monitor_history, dt: np.ones_like(
@@ -1609,7 +1514,7 @@ def test_tda_objective_resolves_nyquist_interval_and_accumulates_full_rate(
         ),
     )
 
-    obj.evaluate(np.zeros(4), need_gradient=True)
+    obj.evaluate(np.zeros(4))
 
     assert obj.last_sampling_interval == 3
     assert obj.reconstruction_window == "hann"
@@ -1634,146 +1539,11 @@ def test_tda_objective_stores_real_meep_histories_as_float64(monkeypatch):
         adjoint_signal_fn=lambda history, dt: np.ones_like(history),
     )
 
-    obj.evaluate(np.zeros(4), need_gradient=True)
+    obj.evaluate(np.zeros(4))
 
     assert _FakeNativeDesignHistorySet.instances[0].history_dtype == np.dtype(
         np.float64
     )
-
-
-@pytest.mark.parametrize("regional_target", (False, True))
-@pytest.mark.parametrize("cylindrical", (False, True))
-def test_tda_gradient_rejects_nonunit_logical_amplitude_before_forward(
-    monkeypatch,
-    regional_target,
-    cylindrical,
-):
-    _install_fake_native_backend(monkeypatch)
-    simulations = []
-
-    class _DeferredFieldRepresentationSimulation(_ReusableSimulation):
-        def __init__(self, fields_are_real):
-            super().__init__(0.1, 6)
-            self._initialized_fields = self.fields
-            self._initialized_fields.is_real = fields_are_real
-            self.fields = None
-            self.initialized = False
-
-        def init_sim(self):
-            self.fields = self._initialized_fields
-            self.initialized = True
-
-    def factory(sources=None):
-        simulation = _DeferredFieldRepresentationSimulation(
-            fields_are_real=sources is not None,
-        )
-        simulations.append(simulation)
-        return simulation
-
-    target = (
-        tm.FieldRegionTarget(
-            (mp.Vector3(0.2), mp.Vector3(0.4)),
-            mp.Ez,
-            adjoint_source_amplitude=1.0j,
-        )
-        if regional_target
-        else tm.PointTarget(
-            mp.Vector3(0.2),
-            mp.Ez,
-            adjoint_source_amplitude=1.0j,
-        )
-    )
-    obj = tm.TDAObjective(
-        design=_FakeDesign(is_cylindrical=cylindrical),
-        simulation=_FakeSimulationSpec(
-            factory,
-            dimensions=mp.CYLINDRICAL if cylindrical else 2,
-            m=0,
-        ),
-        target=target,
-        t_final=0.6,
-        dt=0.1,
-        fom_fn=lambda history, dt: float(np.sum(np.abs(history) ** 2) * dt),
-        adjoint_signal_fn=lambda history, dt: np.ones_like(history),
-    )
-
-    with pytest.raises(
-        ValueError,
-        match="requires adjoint_source_amplitude=1",
-    ):
-        obj.evaluate(np.zeros(4), need_gradient=True)
-
-    assert simulations == []
-
-
-def test_tda_nonunit_adjoint_amplitude_allows_value_only_only(
-    monkeypatch,
-):
-    _install_fake_native_backend(monkeypatch)
-
-    class _FieldRepresentationSimulation(_ReusableSimulation):
-        def __init__(self, fields_are_real):
-            super().__init__(0.1, 6)
-            self.fields.is_real = fields_are_real
-
-        def get_field_point(self, component, position):
-            value = float(self.step + 1)
-            return value if self.fields.is_real else complex(value)
-
-    real_value_only = _make_minimal_tda(
-        sim_factory=lambda sources=None: _FieldRepresentationSimulation(True),
-        adjoint_source_amplitude=1.0j,
-    )
-    value, gradient = real_value_only.evaluate(
-        np.zeros(4),
-        need_gradient=False,
-    )
-    assert np.isfinite(value)
-    assert gradient is None
-
-    simulations = []
-
-    def real_forward_complex_adjoint_factory(sources=None):
-        simulation = _FieldRepresentationSimulation(
-            fields_are_real=sources is None,
-        )
-        simulations.append(simulation)
-        return simulation
-
-    complex_gradient = _make_minimal_tda(
-        sim_factory=real_forward_complex_adjoint_factory,
-        adjoint_source_amplitude=1.0j,
-    )
-    with pytest.raises(ValueError, match="requires adjoint_source_amplitude=1"):
-        complex_gradient.evaluate(
-            np.zeros(4),
-            need_gradient=True,
-        )
-    assert simulations == []
-
-
-def test_adjoint_amplitude_validation_is_collective(monkeypatch):
-    simulation = _FakeSimulation(0.1)
-    simulation.fields.is_real = False
-    monkeypatch.setattr(objectives_module.mp, "count_processors", lambda: 2)
-    monkeypatch.setattr(objectives_module.mp, "sum_to_all", lambda value: 1)
-
-    with pytest.raises(
-        ValueError,
-        match="real Meep fields.*adjoint_source_amplitude.*real",
-    ):
-        objectives_module._validate_adjoint_source_amplitudes(
-            simulation,
-            (1.0j,),
-        )
-
-
-def test_logical_adjoint_amplitude_validation_is_collective(monkeypatch):
-    monkeypatch.setattr(objectives_module.mp, "count_processors", lambda: 2)
-    monkeypatch.setattr(objectives_module.mp, "sum_to_all", lambda value: 1)
-
-    with pytest.raises(ValueError, match="requires adjoint_source_amplitude=1"):
-        objectives_module._validate_logical_adjoint_source_amplitudes((1.0,))
 
 
 @pytest.mark.parametrize("allocated", (False, True))
@@ -1809,14 +1579,13 @@ def test_tda_rejects_simulation_mode_mutation_before_gradient_run():
     obj = _make_minimal_tda(
         sim_factory=None,
         simulation=simulation,
-        design=_FakeDesign(is_cylindrical=True),
-        monitor_position=mp.Vector3(0.5),
-        component=mp.Er,
+        design=_design_block(is_cylindrical=True),
+        target=tm.FieldTarget(mp.Vector3(0.5), mp.Er),
     )
     simulation.m = 0
 
     with pytest.raises(ValueError, match="must not change"):
-        obj.evaluate(np.zeros(4), need_gradient=True)
+        obj.evaluate(np.zeros(4))
 
 
 @pytest.mark.parametrize(
@@ -1832,9 +1601,8 @@ def test_tda_rejects_invalid_cylindrical_point_coordinates(position):
     obj = _make_minimal_tda(
         sim_factory=None,
         simulation=simulation,
-        design=_FakeDesign(is_cylindrical=True),
-        monitor_position=position,
-        component=mp.Ez,
+        design=_design_block(is_cylindrical=True),
+        target=tm.FieldTarget(position, mp.Ez),
     )
 
     with pytest.raises(ValueError, match="cylindrical target positions"):
@@ -1844,14 +1612,13 @@ def test_tda_rejects_invalid_cylindrical_point_coordinates(position):
 def test_tda_objective_keeps_terminal_sample_for_reconstruction(monkeypatch):
     _install_fake_native_backend(monkeypatch)
     obj = tm.TDAObjective(
-        design=_FakeDesign(),
+        design=_design_block(),
         t_final=0.6,
         sim_factory=lambda sources=None: _TerminalSampleSimulation(0.1, 7),
-        monitor_position=mp.Vector3(),
-        component=mp.Ez,
+        target=tm.FieldTarget(mp.Vector3(), mp.Ez),
         dt=0.1,
         max_frequency=1.5,
-        fom_fn=lambda monitor_history, dt: float(
+        objective=lambda monitor_history, dt: float(
             np.sum(np.abs(monitor_history) ** 2) * dt
         ),
         adjoint_signal_fn=lambda monitor_history, dt: np.ones_like(
@@ -1860,7 +1627,7 @@ def test_tda_objective_keeps_terminal_sample_for_reconstruction(monkeypatch):
         ),
     )
 
-    obj.evaluate(np.zeros(4), need_gradient=True)
+    obj.evaluate(np.zeros(4))
 
     assert obj.last_sampling_interval == 3
     assert _FakeNativeDesignHistorySet.instances[0].sample_calls == 3
@@ -1872,8 +1639,7 @@ def test_tda_objective_validates_sampling_configuration():
         update_design=lambda _: None,
         t_final=1.0,
         sim_factory=lambda sources=None: _FakeSimulation(0.1),
-        monitor_position=mp.Vector3(),
-        component=mp.Ez,
+        target=tm.FieldTarget(mp.Vector3(), mp.Ez),
         dt=0.1,
     )
     for invalid_interval in (0, -1, 1.5, True):
@@ -1918,8 +1684,7 @@ def test_tda_objective_reduces_point_monitor_history_once_after_forward():
         update_design=lambda _: None,
         t_final=0.6,
         sim_factory=lambda sources=None: _MultiSampleSimulation(0.1, 6),
-        monitor_position=mp.Vector3(),
-        component=mp.Ez,
+        target=tm.FieldTarget(mp.Vector3(), mp.Ez),
         dt=0.1,
     )
 
@@ -1952,10 +1717,9 @@ def test_tda_objective_grows_preallocated_point_monitor_history(
         update_design=lambda _: None,
         t_final=0.6,
         sim_factory=lambda sources=None: _MultiSampleSimulation(0.1, 20),
-        monitor_position=mp.Vector3(),
-        component=mp.Ez,
+        target=tm.FieldTarget(mp.Vector3(), mp.Ez),
         dt=0.1,
-        fom_fn=lambda history, dt: (
+        objective=lambda history, dt: (
             captured_histories.append(np.array(history, copy=True)) or 0.0
         ),
     )
@@ -1979,8 +1743,7 @@ def test_tda_objective_requires_design_only_for_gradient(monkeypatch):
         update_design=lambda values: updates.append(np.array(values, copy=True)),
         t_final=0.6,
         sim_factory=lambda sources=None: _MultiSampleSimulation(0.1, 6),
-        monitor_position=mp.Vector3(),
-        component=mp.Ez,
+        target=tm.FieldTarget(mp.Vector3(), mp.Ez),
         dt=0.1,
     )
     design = np.array([0.25])
@@ -1990,13 +1753,13 @@ def test_tda_objective_requires_design_only_for_gradient(monkeypatch):
     assert np.isfinite(value)
     assert gradient is None
     assert len(updates) == 1
-    with pytest.raises(ValueError, match="requires design=DesignGrid"):
-        obj.evaluate(design, need_gradient=True)
+    with pytest.raises(ValueError, match="requires a design region"):
+        obj.evaluate(design)
     assert len(updates) == 1
 
 
 def test_point_target_adjoint_source_uses_reversed_forward_sample_times():
-    target = objectives_module._PointTarget(
+    target = objectives_module._PointFieldMonitor(
         monitor_position=mp.Vector3(),
         component=mp.Ez,
     )
@@ -2058,18 +1821,18 @@ def test_adjoint_source_origin_keeps_precision_without_changing_stop_time(
         return []
 
     for target_type in (
-        objectives_module._PointTarget,
-        objectives_module._FieldRegionTarget,
+        objectives_module._PointFieldMonitor,
+        objectives_module._RegionFieldMonitor,
     ):
         monkeypatch.setattr(target_type, "adjoint_sources", capture_sources)
     if kind == "flux":
         target = tm.FluxTarget((mp.Vector3(),), normal=mp.Vector3(1))
     elif kind == "regional":
-        target = tm.FieldRegionTarget((mp.Vector3(),), mp.Hz)
+        target = tm.FieldTarget((mp.Vector3(),), mp.Hz)
     else:
-        target = tm.PointTarget(mp.Vector3(), mp.Ez)
+        target = tm.FieldTarget(mp.Vector3(), mp.Ez)
     objective = tm.TDAObjective(
-        design=_FakeDesign(),
+        design=_design_block(),
         target=target,
         simulation=_FakeSimulationSpec(make_simulation),
         t_final=0.3,
@@ -2080,7 +1843,7 @@ def test_adjoint_source_origin_keeps_precision_without_changing_stop_time(
 
     assert origins
     for component, source_time, times in origins:
-        delay = dt if objectives_module._is_magnetic_component(component) else 0.5 * dt
+        delay = dt if mp.is_magnetic(component) else 0.5 * dt
         assert source_time == precise_time + delay
         assert times[-1] < precise_time
     assert simulations[-1].run_until == rounded_time
@@ -2101,7 +1864,7 @@ def test_point_target_magnetic_adjoint_source_has_opposite_parity():
     try:
         objectives_module._tabulated_cubic_source = fake_tabulated_source
         for component in (mp.Ez, mp.Er, mp.Ep, mp.Hz, mp.Hr, mp.Hp):
-            target = objectives_module._PointTarget(
+            target = objectives_module._PointFieldMonitor(
                 monitor_position=mp.Vector3(),
                 component=component,
             )
@@ -2120,7 +1883,7 @@ def test_point_target_magnetic_adjoint_source_has_opposite_parity():
 
 
 def test_point_target_uses_cylindrical_indexed_transpose_stencil():
-    target = objectives_module._PointTarget(
+    target = objectives_module._PointFieldMonitor(
         monitor_position=mp.Vector3(0.63, 0.0, 0.17),
         component=mp.Er,
     )
@@ -2131,7 +1894,6 @@ def test_point_target_uses_cylindrical_indexed_transpose_stencil():
         np.array([1.0, 2.0, 3.0]),
         np.array([0.1, 0.35, 0.6]),
         actual_time=0.75,
-        source_amplitude=2.0,
         indexed_stencil=(source_data, weights),
     )
 
@@ -2139,7 +1901,7 @@ def test_point_target_uses_cylindrical_indexed_transpose_stencil():
     assert [source.srcdata for source in sources] == list(source_data)
     assert np.allclose(
         [source.amp_arr[0] for source in sources],
-        [0.5, -1.5],
+        weights,
     )
 
 
@@ -2181,16 +1943,12 @@ def test_point_target_batches_indexed_sources_by_component_and_chunk(
         object(),
         mp.Ez,
         mp.Vector3(),
-        mp.Vector3(),
-        2.0,
         (source_data, weights),
     )
     second = objectives_module._adjoint_point_sources(
         object(),
         mp.Ez,
         mp.Vector3(),
-        mp.Vector3(),
-        2.0,
         (source_data, weights),
     )
 
@@ -2198,9 +1956,9 @@ def test_point_target_batches_indexed_sources_by_component_and_chunk(
     assert first[0].srcdata.label == ("a", "b", "e")
     assert first[1].srcdata is source_data[2]
     assert first[2].srcdata is source_data[3]
-    assert np.array_equal(first[0].amp_arr, 2.0 * weights[[0, 1, 4]])
-    assert np.array_equal(first[1].amp_arr, 2.0 * weights[[2]])
-    assert np.array_equal(first[2].amp_arr, 2.0 * weights[[3]])
+    assert np.array_equal(first[0].amp_arr, weights[[0, 1, 4]])
+    assert np.array_equal(first[1].amp_arr, weights[[2]])
+    assert np.array_equal(first[2].amp_arr, weights[[3]])
     assert second[0].srcdata is not first[0].srcdata
     assert len(merged_calls) == 2
 
@@ -2297,8 +2055,8 @@ def test_tda_cubic_sources_use_compact_shared_coefficient_bank(
     assert captured["coefficients"].nbytes == (
         sample_count * channel_count * expected_itemsize
     )
-    legacy_piecewise_bytes = 4 * (sample_count - 1) * channel_count * expected_itemsize
-    assert captured["coefficients"].nbytes < 0.26 * legacy_piecewise_bytes
+    piecewise_cubic_bytes = 4 * (sample_count - 1) * channel_count * expected_itemsize
+    assert captured["coefficients"].nbytes < 0.26 * piecewise_cubic_bytes
 
 
 def test_tda_cubic_sources_keep_complex_path_for_any_nonzero_phase():
@@ -2320,32 +2078,30 @@ def test_tda_objective_rejects_gradient_with_fewer_than_two_field_samples(
 ):
     _install_fake_native_backend(monkeypatch)
     obj = tm.TDAObjective(
-        design=_FakeDesign(shape=(1, 1)),
+        design=_design_block(shape=(1, 1)),
         t_final=0.1,
         sim_factory=lambda sources=None: _OneSampleSimulation(),
-        monitor_position=mp.Vector3(),
-        component=mp.Ez,
+        target=tm.FieldTarget(mp.Vector3(), mp.Ez),
         dt=0.1,
     )
 
     with pytest.raises(RuntimeError, match="at least two field samples"):
-        obj.evaluate(np.array([0.0]), need_gradient=True)
+        obj.evaluate(np.array([0.0]))
 
 
-def test_tda_objective_updates_simulation_spec_with_adaptive_layout(monkeypatch):
+def test_tda_objective_keeps_adaptive_layout_local(monkeypatch):
     _install_fake_native_backend(monkeypatch)
     simulation = _FakeSimulationSpec(
         lambda sources=None: _MultiSampleSimulation(0.1, 6)
     )
     balancer = _FakeAdaptiveBalancer()
     obj = tm.TDAObjective(
-        design=_FakeDesign(),
+        design=_design_block(),
         t_final=0.6,
         simulation=simulation,
-        monitor_position=mp.Vector3(),
-        component=mp.Ez,
+        target=tm.FieldTarget(mp.Vector3(), mp.Ez),
         dt=0.1,
-        fom_fn=lambda monitor_history, dt: float(
+        objective=lambda monitor_history, dt: float(
             np.sum(np.abs(monitor_history) ** 2) * dt
         ),
         adjoint_signal_fn=lambda monitor_history, dt: np.ones_like(
@@ -2354,10 +2110,12 @@ def test_tda_objective_updates_simulation_spec_with_adaptive_layout(monkeypatch)
         chunk_balancer=balancer,
     )
 
-    obj.evaluate(np.zeros(4), need_gradient=True)
+    obj.evaluate(np.zeros(4))
 
-    assert simulation.chunk_layout == "next-layout"
-    assert balancer.prepared == [simulation]
+    assert simulation.chunk_layout == "initial-layout"
+    assert balancer.prepared[0].chunk_layout == "next-layout"
+    assert len(balancer.prepared) == 1
+    assert balancer.prepared[0] is not simulation
     assert len(balancer.captured) == 1
     assert len(balancer.rebalanced) == 1
     assert balancer.rebalanced[0][1] > 0.0
@@ -2366,81 +2124,21 @@ def test_tda_objective_updates_simulation_spec_with_adaptive_layout(monkeypatch)
     assert obj.last_chunk_balance == balancer.last_report
 
 
-def test_tda_objective_uses_effective_adjoint_source_without_mutating_base(
-    monkeypatch,
-):
-    _install_fake_native_backend(monkeypatch)
-    adjoint_sources_seen = []
-
-    def make_simulation(sources=None):
-        if sources is not None:
-            adjoint_sources_seen.append(sources)
-        return _MultiSampleSimulation(0.1, 6)
-
-    simulation = _FakeSimulationSpec(make_simulation)
-    base_size = mp.Vector3(0.1, 0.0)
-    effective_size = mp.Vector3(0.1, 0.2)
-    decision = type(
-        "SourceBoundaryDecision",
-        (),
-        {
-            "source_sizes": (effective_size,),
-            "source_amplitudes": (10.0,),
-        },
-    )()
-    balancer = _FakeAdaptiveBalancer(decision)
-    obj = tm.TDAObjective(
-        design=_FakeDesign(),
-        t_final=0.6,
-        simulation=simulation,
-        monitor_position=mp.Vector3(0.2, -0.1),
-        component=mp.Ez,
-        adjoint_source_size=base_size,
-        adjoint_source_amplitude=1.0,
-        dt=0.1,
-        fom_fn=lambda monitor_history, dt: float(
-            np.sum(np.abs(monitor_history) ** 2) * dt
-        ),
-        adjoint_signal_fn=lambda monitor_history, dt: np.ones_like(
-            monitor_history,
-            dtype=np.complex128,
-        ),
-        chunk_balancer=balancer,
-    )
-
-    obj.evaluate(np.zeros(4), need_gradient=True)
-    obj.evaluate(np.zeros(4), need_gradient=True)
-
-    assert obj.last_source_boundary_decision is decision
-    assert len(adjoint_sources_seen) == 2
-    for sources in adjoint_sources_seen:
-        assert len(sources) == 1
-        assert sources[0].size == effective_size
-        assert sources[0].amplitude == 10.0
-    assert obj.objective.adjoint_source_size == base_size
-    assert obj.objective.adjoint_source_amplitude == 1.0
-    assert len(balancer.prepared_sources) == 2
-    for positions, source_size, source_amplitude in balancer.prepared_sources:
-        assert positions == (obj.objective.monitor_position,)
-        assert source_size == base_size
-        assert source_amplitude == 1.0
-
-
 def test_tda_objective_reuses_simulation_with_adaptive_layout(monkeypatch):
     _install_fake_native_backend(monkeypatch)
     simulation_instance = _ReusableSimulation(0.1, 6)
-    simulation = _FakeSimulationSpec(lambda sources=None: simulation_instance)
+    simulation = restartable_spec(monkeypatch, lambda sources=None: simulation_instance)
     balancer = _FakeAdaptiveBalancer()
     obj = _make_minimal_tda(
         sim_factory=None,
         simulation=simulation,
         chunk_balancer=balancer,
-        reuse_simulation=True,
     )
 
-    obj.evaluate(np.zeros(4), need_gradient=True)
+    obj.evaluate(np.zeros(4))
 
-    assert simulation.chunk_layout == "next-layout"
+    assert simulation.chunk_layout == "initial-layout"
+    assert balancer.prepared[0].chunk_layout == "next-layout"
     assert len(balancer.captured) == 1
     assert len(balancer.rebalanced) == 1
     assert balancer.captured[0][0] is balancer.rebalanced[0][0]

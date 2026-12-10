@@ -2,7 +2,7 @@ import meep as mp
 import numpy as np
 import pytest
 
-from tama_m.multi_tda_objective import MultiTDAObjective
+from tama_m.broadband_tda_objective import BroadbandTDAObjective
 
 
 @pytest.mark.mpi4
@@ -13,26 +13,7 @@ def test_band_reduction_stays_within_the_active_meep_process_group():
     group_index = mp.divide_parallel_processes(2)
     try:
         group_value = complex(group_index + 1)
-        signals = np.zeros((3, 2), dtype=np.complex128)
-
-        result = MultiTDAObjective._distributed_band_transform(
-            signals,
-            lambda band_index: np.full(
-                signals.shape[0],
-                group_value * (band_index + 1),
-                dtype=np.complex128,
-            ),
-        )
-        expected = np.column_stack(
-            [
-                np.full(signals.shape[0], group_value, dtype=np.complex128),
-                np.full(signals.shape[0], 2 * group_value, dtype=np.complex128),
-            ]
-        )
-
-        assert np.array_equal(result, expected)
-
-        objective = object.__new__(MultiTDAObjective)
+        objective = object.__new__(BroadbandTDAObjective)
         objective._flat_target_positions = (None, None, None)
         objective._target_slices = (slice(0, 1), slice(1, 3))
         objective.target_sample_shapes = ((), (2,))

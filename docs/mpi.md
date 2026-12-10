@@ -1,126 +1,56 @@
-# MPI Chunk Topology and Source-Boundary Safety
+# MPI chunk balancing
 
-This guide describes TAMA-M. See the [Python API](api.md) for imports and evaluation methods.
+For temporal targets, both objectives use automatic chunk balancing with a
+direct `SimulationSpec`, no mirrors, and no explicit `chunk_layout`.
+To keep Meep's default partition throughout the run, pass `chunk_balancer=None`
+to the objective. To prescribe a partition, pass an `mp.BinaryPartition`
+as `SimulationSpec.chunk_layout`.
 
-For temporal targets without mirror symmetry, leave
-`SimulationSpec.chunk_layout` unset to use the default automatic chunk
-balancer. In MPI, before the first value or gradient evaluation, this path performs
-one source-free Meep initialization, captures Meep's native
-`BinaryPartition`, and projects only its split positions onto safe Meep grid
-planes. Serial execution skips this probe. TAMA-M preserves Cartesian mixed-axis
-trees and cylindrical R-Z trees.
+Run the packaged example on two ranks from the repository root.
 
-Mirror symmetry and near-to-far targets disable `chunk_balancer="auto"` and
-reject explicit adaptive balancers. They keep fixed forward/adjoint ownership.
-Fixed layouts are supported for temporal targets and non-mirrored near-to-far
-targets. Near-to-far targets combined with mirrors require Meep's default
-partitioning; an explicit `chunk_layout` is rejected. See the
-[target guide](targets.md#near-to-far-targets).
-
-```python
-simulation = tm.SimulationSpec(
-    cell_size=cell_size,
-    boundary_layers=pml_layers,
-    geometry=geometry,
-    sources=sources,
-    geometry_center=geometry_center,
-    resolution=resolution,
-)
-
-# Temporal targets without mirrors use chunk_balancer="auto".
-# Pass chunk_balancer=None only to opt out explicitly.
+```bash
+mpiexec -n 2 python examples/broadband_point.py --check
 ```
 
-The automatic path resolves `SimulationSpec.sources` once per objective
-evaluation and treats every ordinary `mp.Source`, including subclasses such as
-`mp.EigenModeSource`, as a permanent source-boundary constraint.
-`mp.IndexedSource` is excluded from geometric constraints. Use `source_volumes`
-on a custom `AdaptiveAdjointChunkBalancer` only for additional source supports
-that are not present in `SimulationSpec.sources`. A callable may return fresh source objects
-on each evaluation, but their centers and sizes must remain unchanged after the
-layout is prepared.
+## Source locations and partition boundaries
 
-With the direct `SimulationSpec.make` path, default
-zero-size Cartesian and cylindrical `PointTarget` entries use the exact
-rank-local transpose of their native point-sampling stencil through
-`mp.IndexedSource`. Every `FieldRegionTarget` sample uses the same exact
-indexed path, as does every constituent E/H sample of a `FluxTarget` or
-`EigenmodeCoefficientTarget`. Indexed targets remain zero size. Explicit nonzero
-Cartesian point-target sizes,
-`source_boundary_mode="finite"`, and arbitrary `sim_factory` inputs use
-ordinary `mp.Source` objects instead. Do not also list indexed target positions
-in `protected_points` or `source_volumes`; TAMA-M retains these as permanent
-constraints.
+Before the first evaluation, the balancer initializes a source-free simulation
+on the active MPI ranks to obtain Meep's partition tree. It preserves the
+split axes and rank assignments and moves split positions to allowed grid planes.
+Serial execution skips the probe.
 
-During three to eight successful gradient evaluations, TAMA-M combines Meep's
-per-rank timing with TAMA-M's rank-local sampling, reconstruction, and
-gradient-accumulation time. A split-position candidate selected after one
-evaluation is measured by the next evaluation within the fixed Meep topology.
-TAMA-M freezes the best measured layout after two consecutive observations are
-within the imbalance threshold or fail to improve the best critical-rank work
-by at least 1%. A trial that is 2% or more slower than the best is rolled back without
-ending calibration; the best measured layout is frozen after eight
-observations at the latest. Calibration uses ordinary optimizer evaluations.
-Value-only evaluations prepare source-safe boundaries
-but do not advance the workload calibration. Once frozen, the objective stops
-collecting calibration timings and retains that layout for its lifetime.
+Ordinary forward sources in `SimulationSpec.sources` constrain splits along
+axes where the source has zero extent. This includes `mp.EigenModeSource`.
+Indexed sources may cross chunk boundaries. The direct `SimulationSpec` path
+injects temporal adjoint fields with indexed sources at the sampling stencils.
 
-One `AdaptiveAdjointChunkBalancer` instance is bound on first use to one
-`SimulationSpec` object and one effective adjoint-source configuration. Create
-a separate balancer for another simulation or target configuration; reusing the
-instance across them raises an error.
+Supply `protected_points` or additional `source_volumes` to
+`AdaptiveAdjointChunkBalancer` only for constraints the simulation does not already
+supply. Pass that instance as the objective's `chunk_balancer`. Use one instance
+per objective. After layout preparation, a source callable can return new
+objects only if their supports retain the same centers and sizes.
 
-For non-indexed Cartesian target sources, the default source-boundary mode is
-automatic and layout-first:
+An infeasible initial partition raises `ValueError`. The balancer preserves
+the last safe layout if a later proposal violates the constraints. Mirror
+and near-to-far simulations require fixed partitions. A near-to-far simulation
+with mirrors requires Meep's default partition.
 
-1. Move the mixed topology's split positions away from the source support.
-2. If source support is the only reason no safe split remains, expand only the
-   conflicting zero-size source axes to one Meep grid cell and renormalize the
-   source amplitude to preserve its integrated weight.
-3. Retry the same partition tree with the expanded source.
+## Reading the reports
 
-For grid spacing `Delta = 1 / resolution`, each changed source axis gains width
-`Delta` and contributes a factor `1 / Delta` to the source amplitude. This
-policy applies at every resolution in Cartesian 2D and 3D.
+`problem.last_source_boundary_decision` records the initial `method`
+(`"serial"` or `"layout"`), `reason`, and `chunk_layout` when automatic
+balancing is active. A value-only call prepares the layout. It does not
+advance calibration.
 
-For indexed Cartesian `PointTarget` entries,
-the `auto` and `layout` modes leave the source and native topology
-unconstrained at the target; `finite` deliberately selects the
-ordinary finite-source path. `FieldRegionTarget`, `FluxTarget`, and
-`EigenmodeCoefficientTarget` always use exact indexed sources, so an adaptive
-balancer configured with `finite` is rejected when any is present. For
-cylindrical simulations, `auto` and `layout` keep exact indexed adjoint
-sources unchanged, while `finite` is rejected. Adaptive updates use the
-measured per-rank work, preserve Meep's R-Z partition tree, and count
-computational cells as `nr * nz`. No physical `2*pi*r` volume factor is used
-for workload balancing.
+In MPI, calibration uses 3 to 8 successful gradient evaluations. It measures
+Meep and TAMA-M work on each rank during the normal optimization runs.
+It keeps the layout with the lowest measured maximum rank work.
+After at least 3 observations, either of these conditions ends calibration.
 
-Custom constraints or thresholds may be supplied explicitly:
+- Two consecutive observations meet the imbalance threshold (default maximum-to-mean ratio of 1.05).
+- Two consecutive observations improve the previous best maximum rank work by less than 1%.
 
-```python
-chunk_balancer = tm.AdaptiveAdjointChunkBalancer(
-    protected_points=permanent_protected_points,
-    source_volumes=additional_source_volumes,
-    source_boundary_mode="auto",
-    finite_source_width_cells=1.0,
-)
-```
-
-Finite-source regularization cannot fix a structurally infeasible partition,
-such as a tree that leaves too few grid cells for `min_chunk_cells`. TAMA-M
-raises an error in that case. During later workload rebalancing, an unsafe
-proposal is rejected and the last safe mixed layout is retained. After a
-gradient evaluation, `objective.last_chunk_balance` contains the latest
-`AdaptiveChunkBalanceReport`, while
-`objective.last_source_boundary_decision` contains the initialization
-decision. Its `method`, `reason`, `chunk_layout`, `source_sizes`,
-`source_amplitudes`, and `changed_axes` fields report whether the layout or
-finite-source path was selected and the settings actually used by the adjoint
-sources. A value-only evaluation prepares this decision but does not rebalance
-or replace `last_chunk_balance`.
-
-For callers constructing low-level Meep sources directly,
-`regularize_source_size_and_amplitude` remains available for explicit finite
-source normalization. Objective users should instead select
-`AdaptiveAdjointChunkBalancer(source_boundary_mode="finite")` so TAMA-M applies
-the normalization internally.
+A trial at least 2% slower than the best restores the best layout and resets
+both streaks. The eighth observation ends calibration in all cases.
+`problem.last_chunk_balance` gives the latest rank times, imbalance ratio,
+number of moved boundaries, and reason for the decision.

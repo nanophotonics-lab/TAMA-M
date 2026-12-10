@@ -20,28 +20,18 @@ def _make_problem(m, sampling_interval=1):
     size = mp.Vector3(0.4, 0, 0.4)
     center = mp.Vector3(0.65, 0, 0)
     grid = mp.MaterialGrid(mp.Vector3(3, 1, 3), air, dielectric)
-    design = tm.DesignGrid(
-        material_grid=grid,
-        center=center,
-        size=size,
-        shape=shape,
-        background=air,
-        design_material=dielectric,
-        coordinate_system="cylindrical",
-    )
+    design = mp.Block(center=center, size=size, material=grid)
     target = tm.Near2FarTarget(
         near_regions=(
             mp.Near2FarRegion(
                 center=mp.Vector3(1.2, 0, 0),
                 size=mp.Vector3(0, 0, 1.6),
                 direction=mp.R,
-                weight=1,
             ),
             mp.Near2FarRegion(
                 center=mp.Vector3(0.6, 0, 0.8),
                 size=mp.Vector3(1.2, 0, 0),
                 direction=mp.Z,
-                weight=1,
             ),
             mp.Near2FarRegion(
                 center=mp.Vector3(0.6, 0, -0.8),
@@ -59,9 +49,8 @@ def _make_problem(m, sampling_interval=1):
         dimensions=mp.CYLINDRICAL,
         m=m,
         resolution=12,
-        courant=0.5,
         boundary_layers=[mp.PML(0.3, direction=mp.R), mp.PML(0.3, direction=mp.Z)],
-        geometry=[mp.Block(center=center, size=size, material=grid)],
+        geometry=[design],
         sources=[
             mp.Source(pulse, component=mp.Er, center=mp.Vector3(0.6, 0, -0.55)),
             mp.Source(
@@ -195,7 +184,9 @@ def test_cylindrical_farfield_complex_electric_magnetic_objective_gradient():
         [0.3 + 0.2j, -0.4 + 0.1j, 0.2 - 0.3j, 0.5 - 0.2j, -0.1 + 0.4j, 0.3j]
     )
     # Every E/H output contributes a nonzero covector when this sum is nonzero.
-    objective.fom_fn = lambda fields, dt: npa.abs(npa.sum(fields * field_weights)) ** 2
+    objective.objective = (
+        lambda fields, dt: npa.abs(npa.sum(fields * field_weights)) ** 2
+    )
     direction = np.random.default_rng(824).uniform(0.2, 1.0, weights.size)
     direction /= np.linalg.norm(direction)
     value, gradient = objective.fom_and_grad(weights)
@@ -228,7 +219,7 @@ def test_cylindrical_mixed_temporal_farfield_matches_separate_objectives_and_fd(
 ):
     mp.verbosity(0)
     far_only, weights, far = _make_problem(1, sampling_interval=sampling_interval)
-    temporal = tm.PointTarget(mp.Vector3(0.95, 0, 0.35), mp.Er)
+    temporal = tm.FieldTarget(mp.Vector3(0.95, 0, 0.35), mp.Er)
     common = dict(
         design=far_only.design,
         simulation=far_only._simulation_spec,
@@ -239,19 +230,22 @@ def test_cylindrical_mixed_temporal_farfield_matches_separate_objectives_and_fd(
     scalarize = (
         lambda values: 0.4 * values[0] + 0.6 * values[1] + 0.2 * values[0] * values[1]
     )
-    temporal_only = tm.MultiTDAObjective(
+    temporal_only = tm.BroadbandTDAObjective(
         targets=[temporal],
         wavelength_bands=[(1.0, 1.6)],
-        weights=[1.0],
         kernel_length=31,
         **common,
     )
-    mixed = tm.MultiTDAObjective(
+    mixed = tm.BroadbandTDAObjective(
         targets=[temporal, far],
         wavelength_bands=[(1.0, 1.6), None],
-        weights=[1.0, 1.0],
         kernel_length=31,
-        scalarization_fn=scalarize,
+        objective=lambda bands, dt: scalarize(
+            (
+                0.5 * dt * npa.sum(npa.abs(bands[0]) ** 2),
+                0.5 * npa.sum(npa.abs(bands[1][..., :3]) ** 2),
+            )
+        ),
         **common,
     )
     temporal_value, temporal_gradient = temporal_only.fom_and_grad(weights)
@@ -261,9 +255,6 @@ def test_cylindrical_mixed_temporal_farfield_matches_separate_objectives_and_fd(
     expected_gradient = (0.4 + 0.2 * far_value) * temporal_gradient + (
         0.6 + 0.2 * temporal_value
     ) * far_gradient
-    np.testing.assert_allclose(
-        mixed.last_band_objectives, expected_values, rtol=1e-11, atol=1e-13
-    )
     np.testing.assert_allclose(value, scalarize(expected_values), rtol=1e-11)
     np.testing.assert_allclose(gradient, expected_gradient, rtol=5e-3, atol=1e-8)
     direction = np.random.default_rng(823).uniform(0.2, 1.0, weights.size)

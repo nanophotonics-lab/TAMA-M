@@ -521,7 +521,6 @@ def test_sample_reference_mode_supports_negative_normal_in_reciprocal_medium():
         ),
         normal=mp.Vector3(-1.0),
         mode_region=mp.Volume(
-            center=mp.Vector3(),
             size=mp.Vector3(0.0, 1.5),
         ),
         frequency=0.7,

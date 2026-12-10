@@ -6,8 +6,7 @@ channels:
 
 dependencies:
   - python=3.13
-  # Keep the conda CI lane on 1.34 until conda-forge provides 1.35.
-  - pymeep=1.34.0=mpi_mpich_*
+  - pymeep=1.35.0=mpi_mpich_*
   - mpi4py=4.1.2
   - mpich=4.3.2
   - cxx-compiler

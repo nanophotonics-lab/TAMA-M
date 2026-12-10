@@ -11,7 +11,7 @@ from tama_m.eigenmode import (
     mode_power,
 )
 from tama_m.flux import flux_component_pairs
-from tama_m.multi_tda_objective import temporal_convolve_signal
+from tama_m.broadband_tda_objective import temporal_convolve_signal
 from tama_m.sampling_grid import FastPointMonitor
 
 

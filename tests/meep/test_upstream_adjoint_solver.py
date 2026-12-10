@@ -11,7 +11,7 @@ TAMA records 500 time units at its default sampling_interval=1 instead of
 Meep's DFT-decay stopping condition. Fourier transforms use dt/sqrt(2*pi).
 Fixed reference modes use 91 trapezoidal points across each original port.
 These temporal and spatial conversions are not bitwise Meep equivalence.
-Meep supplies the incident-flux normalization and differentiable input filter;
+Meep supplies the incident-flux normalization and differentiable input filter.
 TAMA supplies the objective values and design gradients. No Meep adjoint solve
 is used. The mapped-gradient check uses a second-order forward difference
 to reduce reference truncation error. All other finite-difference formulas
@@ -91,26 +91,20 @@ class _Solver:
     def simulation(self, grid=None):
         geometry = [mp.Block(material=self.silicon, size=mp.Vector3(mp.inf, 1, mp.inf))]
         if grid is not None:
-            geometry.append(
-                mp.Block(center=mp.Vector3(), size=self.design_size, material=grid)
-            )
+            geometry.append(mp.Block(size=self.design_size, material=grid))
         return tm.SimulationSpec(
             resolution=self.resolution,
             cell_size=self.cell_size,
             boundary_layers=[mp.PML(1)],
             sources=self.mode_source,
             geometry=geometry,
-            courant=0.5,
-            eps_averaging=True,
         )
 
     def design(self, medium):
         grid = mp.MaterialGrid(
             mp.Vector3(*self.shape), mp.air, medium, weights=np.ones(self.shape)
         )
-        return grid, tm.DesignGrid(
-            grid, mp.Vector3(), self.design_size, self.shape, mp.air, medium
-        )
+        return grid, mp.Block(size=self.design_size, material=grid)
 
     def target(self, kind, frequency, mode=1, parity=None):
         if kind == "DFT":
@@ -126,7 +120,7 @@ class _Solver:
                 x, y, _, _ = sim.get_array_metadata(dft_cell=monitor)
                 self.dft_point = mp.Vector3(x[4], y[10])
                 sim.reset_meep()
-            return tm.PointTarget(self.dft_point, mp.Ez)
+            return tm.FieldTarget(self.dft_point, mp.Ez)
         center = mp.Vector3(-1 if kind == "reflection" else 1.5)
         weights = np.full(91, 1 / self.resolution)
         weights[[0, -1]] *= 0.5
@@ -155,9 +149,8 @@ class _Solver:
                 simulation=self.simulation(),
                 target=self.target("reflection", frequency),
                 t_final=500,
-                sampling_interval=1,
                 chunk_balancer=None,
-                fom_fn=capture,
+                objective=capture,
             ).fom(np.array([]))
             self.references[frequency] = captured[-1]
         return self.references[frequency]
@@ -200,9 +193,8 @@ class _Solver:
             simulation=self.simulation(grid),
             target=self.target(kind, frequency, mode, parity),
             t_final=500,
-            sampling_interval=1,
             chunk_balancer=None,
-            fom_fn=objective,
+            objective=objective,
         )
         self.results[key] = problem.evaluate(params, need_gradient=need_gradient)
         return self.results[key]
@@ -323,29 +315,35 @@ class _Solver:
 
                 callbacks.append(callback)
         grid, design = self.design(self.silicon)
-        selected = [0]
-        problem = tm.MultiTDAObjective(
+        values, gradients = [], []
+
+        def objective(bands, dt):
+            if need_gradient:
+                return callbacks[selected](bands[selected], dt)
+            values.extend(
+                callback(history, dt) for callback, history in zip(callbacks, bands)
+            )
+            return values[0]
+
+        problem = tm.BroadbandTDAObjective(
             design=design,
             simulation=self.simulation(grid),
             targets=targets,
             t_final=500,
-            sampling_interval=1,
             chunk_balancer=None,
             wavelength_bands=[(1.5, 1.6)] * len(targets),
-            weights=[1.0] * len(targets),
             kernel_length=1,
-            fom_fn=callbacks,
-            scalarization_fn=lambda values: values[selected[0]],
+            objective=objective,
         )
-        # A normalized one-tap filter is the identity. Select each actual target
-        # derivative from MultiTDAObjective without replacing its forward solve.
-        gradients = []
-        for selected[0] in range(len(targets) if need_gradient else 1):
-            _, gradient = problem.evaluate(params, need_gradient=need_gradient)
-            gradients.append(gradient)
-        return (
-            np.asarray(problem.last_band_objectives),
-            np.stack(gradients, axis=-1) if need_gradient else None,
+        if need_gradient:
+            for selected in range(len(targets)):
+                value, gradient = problem.fom_and_grad(params)
+                values.append(value)
+                gradients.append(gradient)
+        else:
+            problem.fom(params)
+        return np.asarray(values), (
+            np.stack(gradients, axis=-1) if need_gradient else None
         )
 
 

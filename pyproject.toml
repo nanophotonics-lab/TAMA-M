@@ -4,12 +4,12 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "tama-m"
-version = "0.7.0a1"
+version = "0.7.0a2"
 description = "TAMA-M: Time-domain Adjoint with Memory-efficient Acceleration for Meep"
 readme = "README.md"
 requires-python = ">=3.11,<3.14"
-license = "GPL-3.0-only"
-license-files = ["LICENSE", "THIRD_PARTY_NOTICES.txt", "licenses/GPL-2.0-or-later.txt"]
+license = "GPL-3.0-or-later"
+license-files = ["LICENSE", "THIRD_PARTY_NOTICES.txt"]
 authors = [
   { name = "JaeHyeon Park" }
 ]
@@ -31,7 +31,7 @@ classifiers = [
 ]
 
 [project.optional-dependencies]
-meep = ["tama-m-native==0.7.0a1"]
+meep = ["tama-m-native==0.7.0a2"]
 
 [project.urls]
 Homepage = "https://github.com/nanophotonics-lab/TAMA-M"

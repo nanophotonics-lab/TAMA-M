@@ -54,6 +54,7 @@ class _FakeSimulation:
     def __init__(self, layout):
         self.chunk_layout = layout
         self.cell_size = mp.Vector3(8, 4)
+        self.dimensions = 2
         self.geometry_center = mp.Vector3()
         self.resolution = 2
         self.structure = _FakeStructure()
@@ -175,6 +176,9 @@ class _FakeSimulationSpec:
         self.geometry_center = geometry_center
         self.resolution = 1
         self.chunk_layout = chunk_layout
+        self.dimensions = mp.Simulation(
+            cell_size=cell_size, resolution=1
+        )._infer_dimensions()
         self.probe = probe
         self.make_calls = []
 
@@ -218,10 +222,6 @@ def _partition_signature(partition):
         _partition_signature(partition.left),
         _partition_signature(partition.right),
     )
-
-
-def _vector_values(vector):
-    return (float(vector.x), float(vector.y), float(vector.z))
 
 
 class _DerivedSource(mp.Source):
@@ -276,16 +276,11 @@ def test_prepare_initial_layout_uses_and_safely_projects_meep_mixed_topology():
         decision = balancer.prepare_initial_layout(
             simulation,
             adjoint_source_positions=(adjoint_source_position,),
-            adjoint_source_size=mp.Vector3(),
-            adjoint_source_amplitude=2.0,
         )
 
     assert isinstance(decision, tm.AdaptiveSourceBoundaryDecision)
     assert decision.method == "layout"
     assert decision.chunk_layout is simulation.chunk_layout
-    assert decision.source_sizes == (mp.Vector3(),)
-    assert decision.source_amplitudes == (2.0,)
-    assert decision.changed_axes == ((),)
     layout = decision.chunk_layout
     assert layout is simulation.chunk_layout
     assert simulation.make_calls == [()]
@@ -496,22 +491,14 @@ def test_prepare_initial_layout_preserves_cylindrical_rz_topology():
     target_on_native_boundary = mp.Vector3(2.0, 0.0, 0.0)
     balancer = tm.AdaptiveAdjointChunkBalancer(min_chunk_cells=2)
 
-    assert adaptive_module._simulation_dimensions(simulation) == 2
-
     with _processor_count(4):
         decision = balancer.prepare_initial_layout(
             simulation,
             adjoint_source_positions=(target_on_native_boundary,),
-            adjoint_source_size=mp.Vector3(),
-            adjoint_source_amplitude=1.5,
         )
 
     assert decision.method == "layout"
     assert "indexed adjoint sources" in decision.reason
-    assert decision.source_sizes == (mp.Vector3(),)
-    assert decision.source_amplitudes == (1.5,)
-    assert decision.changed_axes == ((),)
-    assert balancer._effective_source_volumes == ()
     assert _partition_signature(decision.chunk_layout) == _partition_signature(
         meep_layout
     )
@@ -520,27 +507,7 @@ def test_prepare_initial_layout_preserves_cylindrical_rz_topology():
     assert np.isclose(decision.chunk_layout.right.split_pos, 2.0)
 
 
-def test_cylindrical_adaptive_balancing_rejects_finite_source_mode():
-    probe = _FakeProbeSimulation(mp.BinaryPartition(data=[(mp.R, 2.0), 0, 1]))
-    simulation = _FakeSimulationSpec(
-        probe,
-        cell_size=mp.Vector3(4.0, 0.0, 4.0),
-        geometry_center=mp.Vector3(),
-    )
-    simulation.dimensions = mp.CYLINDRICAL
-    simulation.is_cylindrical = True
-    balancer = tm.AdaptiveAdjointChunkBalancer(source_boundary_mode="finite")
-
-    with pytest.raises(ValueError, match="does not support finite"):
-        balancer.prepare_initial_layout(
-            simulation,
-            adjoint_source_positions=(mp.Vector3(),),
-            adjoint_source_size=mp.Vector3(),
-            adjoint_source_amplitude=1.0,
-        )
-
-
-def test_prepare_initial_layout_uses_per_source_finite_fallback_without_changing_topology():
+def test_unplaceable_point_sources_leave_layout_unset():
     meep_layout = mp.BinaryPartition(
         data=[
             (mp.X, 0.0),
@@ -562,33 +529,17 @@ def test_prepare_initial_layout_uses_per_source_finite_fallback_without_changing
     balancer = tm.AdaptiveAdjointChunkBalancer(
         protected_gap_cells=7.0,
         min_chunk_cells=2,
-        finite_source_width_cells=1.0,
     )
 
-    with _processor_count(4):
-        decision = balancer.prepare_initial_layout(
+    with _processor_count(4), pytest.raises(ValueError, match="boundary constraints"):
+        balancer.prepare_initial_layout(
             simulation,
             adjoint_source_positions=source_positions,
-            adjoint_source_size=mp.Vector3(),
-            adjoint_source_amplitude=2.0,
         )
-
-    assert isinstance(decision, tm.AdaptiveSourceBoundaryDecision)
-    assert decision.method == "finite"
-    assert decision.chunk_layout is simulation.chunk_layout
-    assert _partition_signature(decision.chunk_layout) == _partition_signature(
-        meep_layout
-    )
-    assert tuple(_vector_values(size) for size in decision.source_sizes) == (
-        (0.0, 0.5, 0.0),
-        (0.0, 0.0, 0.5),
-    )
-    assert decision.source_amplitudes == (4.0, 4.0)
-    assert decision.changed_axes == (("y",), ("z",))
-    assert probe.reset_calls == 1
+    assert simulation.chunk_layout is None
 
 
-def test_prepare_initial_layout_treats_exact_split_as_conflict_with_zero_gap():
+def test_unavoidable_partition_split_rejects_ordinary_point():
     meep_layout = mp.BinaryPartition(
         data=[
             (mp.X, 0.0),
@@ -608,21 +559,12 @@ def test_prepare_initial_layout_treats_exact_split_as_conflict_with_zero_gap():
         min_chunk_cells=1,
     )
 
-    with _processor_count(4):
-        decision = balancer.prepare_initial_layout(
+    with _processor_count(4), pytest.raises(ValueError, match="boundary constraints"):
+        balancer.prepare_initial_layout(
             simulation,
             adjoint_source_positions=(mp.Vector3(),),
-            adjoint_source_size=mp.Vector3(),
-            adjoint_source_amplitude=2.0,
         )
-
-    assert decision.method == "finite"
-    assert _partition_signature(decision.chunk_layout) == _partition_signature(
-        meep_layout
-    )
-    assert _vector_values(decision.source_sizes[0]) == (0.5, 0.0, 0.0)
-    assert decision.source_amplitudes == (4.0,)
-    assert decision.changed_axes == (("x",),)
+    assert simulation.chunk_layout is None
 
 
 def test_prepare_initial_layout_excludes_indexed_target_from_boundary_constraints():
@@ -650,8 +592,6 @@ def test_prepare_initial_layout_excludes_indexed_target_from_boundary_constraint
         decision = balancer.prepare_initial_layout(
             simulation,
             adjoint_source_positions=(mp.Vector3(),),
-            adjoint_source_size=mp.Vector3(),
-            adjoint_source_amplitude=2.0,
             indexed_source_mask=(True,),
         )
 
@@ -659,15 +599,11 @@ def test_prepare_initial_layout_excludes_indexed_target_from_boundary_constraint
     assert _partition_signature(decision.chunk_layout) == _partition_signature(
         meep_layout
     )
-    assert decision.source_sizes == (mp.Vector3(),)
-    assert decision.source_amplitudes == (2.0,)
-    assert decision.changed_axes == ((),)
-    assert balancer._effective_source_volumes == ()
     assert np.isclose(decision.chunk_layout.split_pos, 0.0)
     assert not np.isclose(decision.chunk_layout.right.split_pos, 1.0)
 
 
-def test_prepare_initial_layout_regularizes_only_nonindexed_mixed_target():
+def test_unplaceable_ordinary_source_rejects_mixed_target_layout():
     meep_layout = mp.BinaryPartition(
         data=[
             (mp.X, 0.0),
@@ -686,32 +622,15 @@ def test_prepare_initial_layout_regularizes_only_nonindexed_mixed_target():
     balancer = tm.AdaptiveAdjointChunkBalancer(
         protected_gap_cells=7.0,
         min_chunk_cells=2,
-        finite_source_width_cells=1.0,
     )
 
-    with _processor_count(4):
-        decision = balancer.prepare_initial_layout(
+    with _processor_count(4), pytest.raises(ValueError, match="boundary constraints"):
+        balancer.prepare_initial_layout(
             simulation,
             adjoint_source_positions=positions,
-            adjoint_source_sizes=(mp.Vector3(), mp.Vector3()),
-            adjoint_source_amplitudes=(2.0, 3.0),
             indexed_source_mask=(True, False),
         )
-
-    assert decision.method == "finite"
-    assert tuple(_vector_values(size) for size in decision.source_sizes) == (
-        (0.0, 0.0, 0.0),
-        (0.0, 0.0, 0.5),
-    )
-    assert decision.source_amplitudes == (2.0, 6.0)
-    assert decision.changed_axes == ((), ("z",))
-    assert len(balancer._effective_source_volumes) == 1
-    assert balancer._effective_source_volumes[0].center == positions[1]
-    assert _vector_values(balancer._effective_source_volumes[0].size) == (
-        0.0,
-        0.0,
-        0.5,
-    )
+    assert simulation.chunk_layout is None
 
 
 def test_prepare_initial_layout_rejects_changed_indexed_source_configuration():
@@ -722,14 +641,12 @@ def test_prepare_initial_layout_rejects_changed_indexed_source_configuration():
         balancer.prepare_initial_layout(
             simulation,
             adjoint_source_positions=(mp.Vector3(),),
-            adjoint_source_size=mp.Vector3(),
             indexed_source_mask=(True,),
         )
         with pytest.raises(ValueError, match="different simulation or adjoint-source"):
             balancer.prepare_initial_layout(
                 simulation,
                 adjoint_source_positions=(mp.Vector3(),),
-                adjoint_source_size=mp.Vector3(),
                 indexed_source_mask=(False,),
             )
 
@@ -760,8 +677,6 @@ def test_prepare_initial_layout_rejects_permanently_blocked_mixed_topology():
             balancer.prepare_initial_layout(
                 simulation,
                 adjoint_source_positions=(mp.Vector3(3.5, 3.5, 3.5),),
-                adjoint_source_size=mp.Vector3(),
-                adjoint_source_amplitude=1.0,
             )
 
     assert simulation.chunk_layout is None
@@ -792,8 +707,6 @@ def test_prepare_initial_layout_rejects_structurally_infeasible_mixed_topology()
             balancer.prepare_initial_layout(
                 simulation,
                 adjoint_source_positions=(mp.Vector3(),),
-                adjoint_source_size=mp.Vector3(),
-                adjoint_source_amplitude=1.0,
             )
 
     assert simulation.chunk_layout is None
@@ -811,8 +724,6 @@ def test_prepare_initial_layout_rejects_existing_layout_and_skips_serial_probe()
             balancer.prepare_initial_layout(
                 simulation,
                 adjoint_source_positions=(mp.Vector3(),),
-                adjoint_source_size=mp.Vector3(),
-                adjoint_source_amplitude=3.0,
             )
     assert simulation.make_calls == []
 
@@ -821,67 +732,9 @@ def test_prepare_initial_layout_rejects_existing_layout_and_skips_serial_probe()
         serial_decision = balancer.prepare_initial_layout(
             simulation,
             adjoint_source_positions=(mp.Vector3(),),
-            adjoint_source_size=mp.Vector3(),
-            adjoint_source_amplitude=3.0,
         )
     assert serial_decision.chunk_layout is None
-    assert serial_decision.source_sizes == (mp.Vector3(),)
-    assert serial_decision.source_amplitudes == (3.0,)
-    assert serial_decision.changed_axes == ((),)
     assert simulation.make_calls == []
-
-
-def test_prepare_initial_layout_honors_explicit_finite_mode_in_serial():
-    simulation = _FakeSimulationSpec(
-        _FakeProbeSimulation(None),
-        cell_size=mp.Vector3(4.0, 4.0),
-    )
-    simulation.resolution = 4
-    balancer = tm.AdaptiveAdjointChunkBalancer(source_boundary_mode="finite")
-
-    with _processor_count(1):
-        decision = balancer.prepare_initial_layout(
-            simulation,
-            adjoint_source_positions=(mp.Vector3(),),
-            adjoint_source_size=mp.Vector3(),
-            adjoint_source_amplitude=2.0,
-        )
-
-    assert decision.method == "finite"
-    assert _vector_values(decision.source_sizes[0]) == (0.25, 0.25, 0.0)
-    assert decision.source_amplitudes == (32.0,)
-    assert decision.changed_axes == (("x", "y"),)
-    assert simulation.make_calls == []
-
-
-def test_prepare_initial_layout_regularizes_each_adjoint_source_setting():
-    simulation = _FakeSimulationSpec(
-        _FakeProbeSimulation(None),
-        cell_size=mp.Vector3(4.0, 4.0),
-    )
-    simulation.resolution = 4
-    balancer = tm.AdaptiveAdjointChunkBalancer(source_boundary_mode="finite")
-
-    with _processor_count(1):
-        decision = balancer.prepare_initial_layout(
-            simulation,
-            adjoint_source_positions=(mp.Vector3(-0.5), mp.Vector3(0.5)),
-            adjoint_source_sizes=(
-                mp.Vector3(),
-                mp.Vector3(0.5, 0.0),
-            ),
-            adjoint_source_amplitudes=(2.0 + 1.0j, 3.0 - 2.0j),
-        )
-
-    assert tuple(_vector_values(size) for size in decision.source_sizes) == (
-        (0.25, 0.25, 0.0),
-        (0.5, 0.25, 0.0),
-    )
-    assert decision.source_amplitudes == (
-        32.0 + 16.0j,
-        12.0 - 8.0j,
-    )
-    assert decision.changed_axes == (("x", "y"), ("y",))
 
 
 def test_adaptive_balancer_combines_timing_and_projects_safe_grid_boundary():
@@ -889,10 +742,7 @@ def test_adaptive_balancer_combines_timing_and_projects_safe_grid_boundary():
     sim = _FakeSimulation(current_layout)
     balancer = tm.AdaptiveAdjointChunkBalancer(
         protected_points=[mp.Vector3(1.0, 0.0)],
-        sensitivity=0.5,
         imbalance_threshold=1.01,
-        protected_gap_cells=2.0,
-        min_chunk_cells=4,
     )
     balancer._meep_balancer = _FakeMeepBalancer()
     balancer.capture_timing = lambda _sim: _timing([2.0, 2.0])
@@ -920,7 +770,6 @@ def test_adaptive_balancer_projects_to_shifted_rounded_meep_grid_boundary():
     sim.geometry_center = mp.Vector3(-0.25, 0.0)
     sim.resolution = 2
     balancer = tm.AdaptiveAdjointChunkBalancer(
-        sensitivity=0.5,
         imbalance_threshold=1.01,
         protected_gap_cells=0.0,
         min_chunk_cells=1,
@@ -1303,10 +1152,18 @@ def test_cartesian_balancer_restores_nonfinite_zero_work_boundary():
 
 if __name__ == "__main__":
     test_prepare_initial_layout_uses_and_safely_projects_meep_mixed_topology()
-    test_prepare_initial_layout_uses_per_source_finite_fallback_without_changing_topology()
+    test_prepare_initial_layout_excludes_indexed_target_from_boundary_constraints()
     test_prepare_initial_layout_rejects_permanently_blocked_mixed_topology()
     test_prepare_initial_layout_rejects_structurally_infeasible_mixed_topology()
     test_prepare_initial_layout_rejects_existing_layout_and_skips_serial_probe()
     test_adaptive_balancer_combines_timing_and_projects_safe_grid_boundary()
     test_adaptive_balancer_projects_to_shifted_rounded_meep_grid_boundary()
     test_adaptive_balancer_keeps_layout_below_threshold()
+
+
+@pytest.mark.parametrize(
+    "option", [{"source_boundary_mode": "finite"}, {"finite_source_width_cells": 1}]
+)
+def test_balancer_rejects_finite_source_overrides(option):
+    with pytest.raises(TypeError, match=next(iter(option))):
+        tm.AdaptiveAdjointChunkBalancer(**option)

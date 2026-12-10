@@ -2,10 +2,12 @@
 
 from dataclasses import replace
 
+import autograd.numpy as npa
 import meep as mp
 import numpy as np
 import pytest
 
+from tama_m.design_collection import _as_design_grid
 import tama_m as tm
 from test_adaptive_chunking_mpi import _make_cylindrical_objective
 from test_cylindrical_near2far import _make_problem as _make_farfield_problem
@@ -26,7 +28,6 @@ def _make_material_problem(
     m,
     *,
     sampling_interval=1,
-    reuse_simulation=False,
     axis_design=False,
 ):
     base, weights, far_target = _make_farfield_problem(m, sampling_interval)
@@ -49,21 +50,14 @@ def _make_material_problem(
         eta=0.42,
     )
     center = mp.Vector3(0.2, 0, 0) if axis_design else base.design.center
-    design = replace(
-        base.design,
-        material_grid=grid,
-        center=center,
-        background=medium1,
-        design_material=medium2,
-        material_factor=None,
-    )
+    design = mp.Block(center=center, size=base.design.size, material=grid)
     simulation = replace(
         base._simulation_spec,
-        geometry=[mp.Block(center=center, size=design.size, material=grid)],
+        geometry=[design],
         eps_averaging=material_kind
         in ("eps_averaging", "smoothing", "tensor_smoothing"),
     )
-    temporal_target = tm.PointTarget(
+    temporal_target = tm.FieldTarget(
         mp.Vector3(0.95, 0, 0.35), mp.Ez if axis_design else mp.Er
     )
     common = dict(
@@ -72,19 +66,22 @@ def _make_material_problem(
         t_final=base.t_final,
         sampling_interval=sampling_interval,
         chunk_balancer=None,
-        reuse_simulation=reuse_simulation,
     )
     if target_kind == "near2far":
         objective = tm.TDAObjective(target=far_target, **common)
     elif target_kind == "temporal":
         objective = tm.TDAObjective(target=temporal_target, **common)
     else:
-        objective = tm.MultiTDAObjective(
+        objective = tm.BroadbandTDAObjective(
             targets=[temporal_target, far_target],
             wavelength_bands=[(1.0, 1.6), None],
-            weights=[1.0, 1.0],
             kernel_length=31,
-            scalarization_fn=_scalarize,
+            objective=lambda bands, dt: _scalarize(
+                (
+                    0.5 * dt * npa.sum(npa.abs(bands[0]) ** 2),
+                    0.5 * npa.sum(npa.abs(bands[1][..., :3]) ** 2),
+                )
+            ),
             **common,
         )
     return objective, weights, common, temporal_target, far_target
@@ -94,25 +91,48 @@ def _scalarize(values):
     return 0.4 * values[0] + 0.6 * values[1] + 0.2 * values[0] * values[1]
 
 
+def test_annular_tensor_restart_after_integrated_forward_source(monkeypatch):
+    objective, weights, common, _, _ = _make_material_problem(
+        "offdiagonal", "temporal", -1
+    )
+    for source in common["simulation"].sources:
+        source.src = mp.GaussianSource(0.8, fwidth=0.6, cutoff=3, is_integrated=True)
+
+    restarts = []
+    restart = mp.Simulation.restart_fields
+
+    def count_restart(sim):
+        restarts.append(sim.m)
+        restart(sim)
+
+    monkeypatch.setattr(mp.Simulation, "restart_fields", count_restart)
+    _, gradient = objective.fom_and_grad(weights)
+    assert restarts == [1]
+    direction = np.linspace(0.2, 1.0, weights.size)
+    direction /= np.linalg.norm(direction)
+    h = 1e-4
+    fd = (
+        objective.fom(weights + h * direction) - objective.fom(weights - h * direction)
+    ) / (2 * h)
+    assert abs(fd) > 1e-9
+    np.testing.assert_allclose(gradient @ direction, fd, rtol=5e-3, atol=0)
+
+
 @pytest.mark.parametrize(
     (
         "material_kind",
         "target_kind",
         "m",
         "sampling_interval",
-        "reuse_simulation",
         "axis_design",
     ),
     [
-        pytest.param(
-            "diagonal", "temporal", 0, 1, False, True, id="diagonal-axis-m0-ez"
-        ),
+        pytest.param("diagonal", "temporal", 0, 1, True, id="diagonal-axis-m0-ez"),
         pytest.param(
             "offdiagonal",
             "temporal",
             1,
             1,
-            True,
             False,
             marks=pytest.mark.mpi2,
             id="offdiagonal-temporal-m1-reuse",
@@ -123,15 +143,12 @@ def _scalarize(values):
             -1,
             1,
             False,
-            False,
             marks=[pytest.mark.mpi2, pytest.mark.mpi4],
             id="offdiagonal-near2far-mminus1",
         ),
+        pytest.param("eps_averaging", "temporal", 0, 1, False, id="eps-averaging-m0"),
         pytest.param(
-            "eps_averaging", "temporal", 0, 1, False, False, id="eps-averaging-m0"
-        ),
-        pytest.param(
-            "smoothing", "temporal", -1, 1, True, False, id="smoothing-temporal-reuse"
+            "smoothing", "temporal", -1, 1, False, id="smoothing-temporal-reuse"
         ),
         pytest.param(
             "smoothing",
@@ -139,19 +156,15 @@ def _scalarize(values):
             1,
             2,
             False,
-            False,
             marks=pytest.mark.mpi2,
             id="smoothing-near2far-m1-sparse",
         ),
-        pytest.param(
-            "smoothing", "mixed", 0, 1, False, False, id="smoothing-mixed-m0"
-        ),
+        pytest.param("smoothing", "mixed", 0, 1, False, id="smoothing-mixed-m0"),
         pytest.param(
             "tensor_smoothing",
             "mixed",
             -1,
             2,
-            True,
             False,
             marks=[pytest.mark.mpi2, pytest.mark.mpi4],
             id="tensor-smoothing-mixed-mminus1-sparse",
@@ -163,7 +176,6 @@ def test_cylindrical_material_gradient_matches_two_step_fd(
     target_kind,
     m,
     sampling_interval,
-    reuse_simulation,
     axis_design,
 ):
     mp.verbosity(0)
@@ -172,7 +184,6 @@ def test_cylindrical_material_gradient_matches_two_step_fd(
         target_kind,
         m,
         sampling_interval=sampling_interval,
-        reuse_simulation=reuse_simulation,
         axis_design=axis_design,
     )
     direction = np.random.default_rng(822).uniform(0.2, 1.0, weights.size)
@@ -212,10 +223,9 @@ def test_cylindrical_material_gradient_matches_two_step_fd(
         atol=0,
     )
     if target_kind == "mixed":
-        temporal = tm.MultiTDAObjective(
+        temporal = tm.BroadbandTDAObjective(
             targets=[temporal_target],
             wavelength_bands=[(1.0, 1.6)],
-            weights=[1.0],
             kernel_length=31,
             **common,
         )
@@ -253,23 +263,18 @@ def _inverse_cylindrical_tensor(
         weights=np.asarray(weights).reshape(3, 1, 3),
         do_averaging=do_averaging,
         beta=16,
-        eta=0.5,
     )
-    design = tm.DesignGrid(
-        material_grid=grid,
+    design = mp.Block(
         center=mp.Vector3(0.8, 0, 0.027),
         size=mp.Vector3(1.2, 0, 1.2),
-        shape=(3, 3),
-        background=medium1,
-        design_material=medium2,
-        coordinate_system="cylindrical",
+        material=grid,
     )
     simulation = mp.Simulation(
         cell_size=mp.Vector3(1.8, 0, 2),
         dimensions=mp.CYLINDRICAL,
         resolution=20,
         force_all_components=True,
-        geometry=[mp.Block(center=design.center, size=design.size, material=grid)],
+        geometry=[design],
         eps_averaging=eps_averaging,
         subpixel_tol=1e-10,
     )
@@ -277,7 +282,7 @@ def _inverse_cylindrical_tensor(
         if native:
             from tama_m.sampling_grid import _prepare_native_material
 
-            _prepare_native_material(simulation, design)
+            _prepare_native_material(simulation, _as_design_grid(design, simulation))
         simulation.init_sim()
         return np.asarray(
             [
@@ -365,28 +370,20 @@ def test_cylindrical_tensor_independent_regions_match_each_region_fd():
             do_averaging=bool(index),
             beta=8 if index else 0,
         )
-        design = replace(
-            base.design,
-            material_grid=grid,
-            center=mp.Vector3(radius, 0, 0),
-            shape=shape,
-            background=low,
-            design_material=high,
-            material_factor=None,
+        design = mp.Block(
+            center=mp.Vector3(radius), size=base.design.size, material=grid
         )
         designs.append(design)
-        geometry.append(mp.Block(center=design.center, size=design.size, material=grid))
-    objective = tm.MultiTDAObjective(
+        geometry.append(design)
+    objective = tm.BroadbandTDAObjective(
         designs=designs,
         simulation=replace(
             base._simulation_spec, geometry=geometry, eps_averaging=True
         ),
         targets=[target],
         wavelength_bands=[(1.0, 1.6)],
-        weights=[1.0],
         kernel_length=31,
         t_final=base.t_final,
-        sampling_interval=1,
         chunk_balancer=None,
     )
     _check_region_derivatives(objective, designs)
@@ -401,23 +398,16 @@ def test_cylindrical_tensor_adaptive_chunks_match_fixed_and_fd():
     base, shape = _make_cylindrical_objective("tda")
     first, second = _tensor_media()
     grid = mp.MaterialGrid(mp.Vector3(shape[0], 1, shape[1]), first, second)
-    design = replace(
-        base.design,
-        material_grid=grid,
-        background=first,
-        design_material=second,
-        material_factor=None,
-    )
+    design = mp.Block(center=base.design.center, size=base.design.size, material=grid)
     common = dict(
         design=design,
         simulation=replace(
             base._simulation_spec,
-            geometry=[mp.Block(center=design.center, size=design.size, material=grid)],
+            geometry=[design],
         ),
-        target=tm.PointTarget(mp.Vector3(0.8, 0, 0.65), mp.Er),
+        target=tm.FieldTarget(mp.Vector3(0.8, 0, 0.65), mp.Er),
         t_final=base.t_final,
         dt=base.dt,
-        sampling_interval=1,
     )
     adaptive = tm.TDAObjective(**common)
     fixed = tm.TDAObjective(
@@ -483,7 +473,7 @@ def test_cylindrical_fixed_tensor_background_matches_two_step_fd(kind):
     mp.verbosity(0)
     objective = _fixed_tensor_background(kind)
     assert not objective._simulation_spec.eps_averaging
-    assert _uses_material_jacobian(objective._simulation_spec, objective.design)
+    assert _uses_material_jacobian(objective._simulation_spec, objective._design)
     weights, direction = _design_and_direction(objective)
     value, gradient = objective.fom_and_grad(weights)
     directional_adjoint = float(np.asarray(gradient).ravel() @ direction)
@@ -518,7 +508,7 @@ def test_cylindrical_fixed_tensor_background_matches_two_step_fd(kind):
             "fixed_tensor_pml",
             RuntimeError,
             "cylindrical off-diagonal adjoint correction does not support "
-            "material overlapping PML",
+            "materials that overlap the PML",
         ),
         (
             "fixed_tensor_dispersion",
@@ -536,7 +526,7 @@ def test_cylindrical_material_gradient_rejects_unsupported_media(
     mp.verbosity(0)
     if invalid == "design_dispersion":
         objective, _, _, _, _ = _make_material_problem("offdiagonal", "temporal", 1)
-        objective.design.material_grid.medium2.E_susceptibilities = [
+        objective.design.material.medium2.E_susceptibilities = [
             mp.LorentzianSusceptibility(frequency=0.9, gamma=0.05, sigma=0.1)
         ]
     else:

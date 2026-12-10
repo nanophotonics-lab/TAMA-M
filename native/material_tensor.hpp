@@ -4,9 +4,12 @@
 #include <meep/meepgeom.hpp>
 #include <ctl-math.h>
 
+#include <algorithm>
 #include <array>
 #include <cmath>
+#include <limits>
 #include <stdexcept>
+#include <string>
 
 namespace tama_material_tensor {
 
@@ -123,8 +126,15 @@ inline double projected_average(ProjectionAverage p, double tol, int maxeval) {
     number lo[1] = {(p.dim == meep::D2 || p.dim == meep::Dcyl) ? -meep::pi / 2 : -1.0};
     number hi[1] = {-lo[0]}, error;
     integer status;
-    return adaptive_integration(projection_integrand, lo, hi, 1, &p, 0, tol, maxeval,
-                                &error, &status);
+    // The fill fraction is dimensionless and may vanish after projection.
+    const double abs_tol = std::min(tol, std::numeric_limits<double>::epsilon());
+    const number fill = adaptive_integration(projection_integrand, lo, hi, 1, &p,
+                                             abs_tol, tol, maxeval, &error, &status);
+    if (status != 0 || !std::isfinite(fill) || !std::isfinite(error))
+        throw std::runtime_error(
+            "subpixel projection integration did not converge (status=" +
+            std::to_string(status) + ", maxeval=" + std::to_string(maxeval) + ")");
+    return fill;
 }
 
 inline void generalized_material_row(meep_geom::geom_epsilon *geps, meep::component c,
@@ -147,7 +157,7 @@ inline void generalized_material_row(meep_geom::geom_epsilon *geps, meep::compon
         geps->eff_chi1inv_row(c, row, v, tol, maxeval);
         return;
     }
-    // Scalar 3D also needs the normalized kernel (Meep 1.34 used integer 4/3).
+    // Scalar 3D also needs the normalized kernel.
     // Preserve Meep's analytic geometric-interface branch whenever it applies.
     symm_matrix base;
     bool fallback;

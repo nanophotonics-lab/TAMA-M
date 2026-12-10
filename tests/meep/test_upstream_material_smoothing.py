@@ -1,11 +1,11 @@
-"""Forward-only adaptations of Meep v1.34.0 MaterialGrid regressions.
+"""Forward-only adaptations of Meep MaterialGrid regressions.
 
 Source: https://github.com/NanoComp/meep/blob/
 3e7b7fee0da4a9b91b07acd9f71d35d674396563/python/tests/test_material_grid.py
 Source SHA256: f587dc3820db82c0b809af07f77ec1e52a6cb505a9bdeef16262676e03ff14c7
 Adapted from Meep, Copyright (C) Massachusetts Institute of Technology,
-GPL-2.0-or-later. These low-level forward tests retain upstream Bloch vectors;
-they do not imply Bloch support in TAMA's high-level adjoint interface.
+GPL-2.0-or-later. These low-level forward tests retain upstream Bloch vectors.
+They do not imply Bloch support in TAMA's high-level adjoint interface.
 """
 
 import json
@@ -14,24 +14,18 @@ import time
 import meep as mp
 import numpy as np
 import pytest
+
+from tama_m.design_collection import _as_design_grid
 from scipy.ndimage import gaussian_filter
 
-from tama_m import DesignGrid
 from tama_m.sampling_grid import _prepare_native_material
 
 
-def _prepare(sim, grid, mode, shape):
+def _prepare(sim, grid, mode):
     if mode == "stock":
         return
     block = sim.geometry[0]
-    design = DesignGrid(
-        material_grid=grid,
-        center=block.center,
-        size=block.size,
-        shape=shape,
-        background=grid.medium1,
-        design_material=grid.medium2,
-    )
+    design = _as_design_grid(block, sim)
     _prepare_native_material(sim, design)
     assert sim.subpixel_tol <= 1e-8
     if mode == "near_isotropic":
@@ -86,7 +80,6 @@ def _circle_frequency(resolution, weights, mode):
         weights=weights,
         do_averaging=True,
         beta=1000,
-        eta=0.5,
     )
     fcen, df = 0.3, 0.06
     sim = mp.Simulation(
@@ -102,7 +95,7 @@ def _circle_frequency(resolution, weights, mode):
         ],
         k_point=mp.Vector3(0.3892, 0.1597),
     )
-    _prepare(sim, grid, mode, (1200, 1200))
+    _prepare(sim, grid, mode)
     return _mode_frequency(
         sim,
         mp.Hz,
@@ -148,7 +141,6 @@ def _sphere_frequency(mode):
             weights=weights,
             do_averaging=True,
             beta=1000,
-            eta=0.5,
         )
         geometry = [mp.Block(size=mp.Vector3(1, 1, 1), material=grid)]
     fcen = 1 / 1.27
@@ -168,7 +160,7 @@ def _sphere_frequency(mode):
         k_point=mp.Vector3(0.23, -0.17, 0.35),
     )
     if grid is not None:
-        _prepare(sim, grid, mode, (50, 50, 50))
+        _prepare(sim, grid, mode)
     return _mode_frequency(
         sim,
         mp.Ez,

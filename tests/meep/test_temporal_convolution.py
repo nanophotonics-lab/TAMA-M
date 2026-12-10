@@ -1,11 +1,10 @@
 """Full FIR primitives, independent of FDTD and objective scalarization."""
 
-
 import numpy as np
 import pytest
 from scipy.signal import convolve
 
-import tama_m.multi_tda_objective as module
+import tama_m.broadband_tda_objective as module
 
 
 @pytest.mark.parametrize("shape", [(1,), (3, 2), (17, 2, 3)])

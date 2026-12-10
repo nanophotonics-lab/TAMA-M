@@ -6,14 +6,13 @@ from typing import Optional, Sequence, Tuple
 
 import meep as mp
 import numpy as np
+from meep.binary_partition_utils import enumerate_leaf_nodes
 from meep.chunk_balancer import ChunkBalancer
 from meep.timing_measurements import MeepTimingMeasurements
 
 from . import native_sampler
-from .chunking import (
-    _meep_grid_axis_boundaries,
-    regularize_source_size_and_amplitude,
-)
+from .chunking import _MEEP_AXES, _meep_grid_axis_boundaries
+from .coords import _meep_dimensions
 
 
 @dataclass(frozen=True)
@@ -22,7 +21,7 @@ class AdaptiveChunkBalanceReport:
 
     Attributes:
         rank_work_seconds: Per-rank work values used by the decision. In MPI
-            these combine Meep and TAMA timing; in serial this contains the
+            these combine Meep and TAMA timing. In serial, this contains the
             supplied extra-work time.
         max_to_mean: Maximum rank work divided by mean rank work.
         moved_boundaries: Number of partition split planes whose positions
@@ -34,8 +33,8 @@ class AdaptiveChunkBalanceReport:
             is the supplied wall time or extra-work time.
         topology: Split-axis label for the current partition tree.
         next_topology: Split-axis label for the selected partition tree.
-        topology_changed: Reserved topology-change flag; currently always
-            `False` because the native partition tree is preserved.
+        topology_changed: `False` because calibration moves split planes within the
+            existing partition tree.
         exploring: Whether workload calibration remains active after this
             decision.
     """
@@ -54,25 +53,22 @@ class AdaptiveChunkBalanceReport:
 
 @dataclass(frozen=True)
 class AdaptiveSourceBoundaryDecision:
-    """Effective adjoint-source settings for a Meep-native chunk layout.
+    """Meep chunk-layout decision for source-boundary constraints.
 
     Attributes:
-        method: Selected handling mode: `serial`, `layout`, or `finite`.
+        method: Selected handling mode, either `serial` or `layout`.
         reason: Human-readable explanation of the selected mode.
-        chunk_layout: Effective Meep partition assigned to the simulation
-            specification, or `None` when no explicit layout is used.
-        source_sizes: Effective adjoint-source size for each target.
-        source_amplitudes: Effective adjoint-source amplitude for each target.
-        changed_axes: Source axes widened by finite-source fallback for each
-            target.
+        chunk_layout: Initial Meep partition of the simulation specification
+            passed to `prepare_initial_layout`: the projected layout assigned
+            to it in MPI runs, or its existing layout in serial runs (`None`
+            when no explicit layout is used). Later rebalancing does not change
+            this value. Each objective stores each new layout in its own copy of
+            the specification.
     """
 
     method: str
     reason: str
     chunk_layout: Optional[mp.BinaryPartition]
-    source_sizes: Tuple[mp.Vector3, ...]
-    source_amplitudes: Tuple[complex, ...]
-    changed_axes: Tuple[Tuple[str, ...], ...]
 
 
 def _combine_timing_measurements(
@@ -98,13 +94,6 @@ def _combine_timing_measurements(
         dft_relative_change=[],
         overlap_relative_change=[],
         relative_energy=[],
-    )
-
-
-def _is_cylindrical(simulation) -> bool:
-    return bool(
-        getattr(simulation, "is_cylindrical", False)
-        or getattr(simulation, "dimensions", None) == mp.CYLINDRICAL
     )
 
 
@@ -141,9 +130,7 @@ def _topology_label(partition: mp.BinaryPartition) -> str:
 
 
 def _leaf_proc_ids(partition: mp.BinaryPartition) -> Tuple[int, ...]:
-    if partition.proc_id is not None:
-        return (int(partition.proc_id),)
-    return (*_leaf_proc_ids(partition.left), *_leaf_proc_ids(partition.right))
+    return tuple(int(leaf.proc_id) for leaf in enumerate_leaf_nodes(partition))
 
 
 def _simulation_partition(sim: mp.Simulation):
@@ -297,12 +284,7 @@ def _forward_source_volumes(sources: Sequence[mp.Source]) -> Tuple[mp.Volume, ..
             raise ValueError(
                 "each non-indexed forward source must expose Vector3 center and size"
             )
-        volumes.append(
-            mp.Volume(
-                center=mp.Vector3(center.x, center.y, center.z),
-                size=mp.Vector3(size.x, size.y, size.z),
-            )
-        )
+        volumes.append(mp.Volume(center=center, size=size))
     result = tuple(volumes)
     _source_bounds(result)
     return result
@@ -367,58 +349,13 @@ def _split_positions(partition: mp.BinaryPartition) -> Tuple[float, ...]:
     )
 
 
-def _partition_axes(partition: mp.BinaryPartition) -> Tuple:
-    axes = []
-
-    def collect(node):
-        if node.proc_id is not None:
-            return
-        if node.split_dir not in axes:
-            axes.append(node.split_dir)
-        collect(node.left)
-        collect(node.right)
-
-    collect(partition)
-    return tuple(axes)
-
-
-def _combine_bounds(*arrays: np.ndarray) -> np.ndarray:
-    nonempty = [array for array in arrays if array.size]
-    if not nonempty:
-        return np.empty((0, 2, 3), dtype=float)
-    return np.concatenate(nonempty, axis=0)
-
-
-def _simulation_dimensions(simulation_spec) -> int:
-    if _is_cylindrical(simulation_spec):
-        return 2
-    dimensions = getattr(simulation_spec, "dimensions", None)
-    if dimensions in (2, 3):
-        return int(dimensions)
-    size = _vector_array(simulation_spec.cell_size)
-    return 3 if size[2] > 0 else 2
-
-
-def _source_volumes(
-    positions: Sequence[mp.Vector3],
-    sizes: Sequence[mp.Vector3],
-) -> Tuple[mp.Volume, ...]:
-    return tuple(
-        mp.Volume(center=position, size=size)
-        for position, size in zip(positions, sizes)
-    )
-
-
 class AdaptiveAdjointChunkBalancer:
     """Adapt boundaries of Meep's native topology using measured TDA work.
 
     `prepare_initial_layout` preserves Meep's native partition tree and
     projects only its split positions. Ordinary forward sources discovered
-    from `SimulationSpec` impose source-boundary constraints; indexed sources
-    do not. Other Cartesian point targets use a layout-first policy and, in
-    `auto` mode, a one-cell finite-source fallback when source placement alone
-    blocks every safe split position. Cylindrical indexed adjoint sources
-    remain exact zero-size sources. Workload calibration uses ordinary
+    from `SimulationSpec` constrain the positions of partition boundaries.
+    Indexed adjoint sources can cross chunk boundaries. Workload calibration uses ordinary
     gradient evaluations: it records at least three observations and freezes the
     best measured layout after two consecutive balanced observations, two
     consecutive observations without at least one-percent best-score
@@ -427,8 +364,7 @@ class AdaptiveAdjointChunkBalancer:
     rolled back immediately without ending calibration.
 
     Args:
-        protected_points: Permanent point constraints that are never
-            regularized.
+        protected_points: Positions that partition boundaries must avoid.
         source_volumes: Additional permanent source supports that are not
             discoverable from `SimulationSpec.sources`. Adjoint targets and
             ordinary forward sources are supplied automatically by TDA
@@ -438,14 +374,6 @@ class AdaptiveAdjointChunkBalancer:
         protected_gap_cells: Minimum split distance from zero-extent sources
             and permanent protected points, in Meep grid cells.
         min_chunk_cells: Minimum grid cells retained by each partition leaf.
-        source_boundary_mode: `auto` tries layout projection before finite
-            fallback for non-indexed targets, `layout` disables fallback,
-            and `finite` selects ordinary finite Cartesian adjoint sources
-            on the topology's split axes (or all simulated axes in serial).
-            Cylindrical simulations support `auto` and `layout` only
-            because their exact indexed adjoint sources must remain zero size.
-        finite_source_width_cells: Width assigned to each regularized source
-            axis, in Meep grid cells.
     """
 
     _MIN_REBALANCE_OBSERVATIONS = 3
@@ -463,8 +391,6 @@ class AdaptiveAdjointChunkBalancer:
         imbalance_threshold: float = 1.05,
         protected_gap_cells: float = 2.0,
         min_chunk_cells: int = 4,
-        source_boundary_mode: str = "auto",
-        finite_source_width_cells: float = 1.0,
     ) -> None:
         if not 0.0 <= sensitivity <= 1.0:
             raise ValueError("sensitivity must be between 0 and 1")
@@ -474,12 +400,6 @@ class AdaptiveAdjointChunkBalancer:
             raise ValueError("protected_gap_cells must be nonnegative")
         if min_chunk_cells <= 0:
             raise ValueError("min_chunk_cells must be positive")
-        if source_boundary_mode not in ("auto", "layout", "finite"):
-            raise ValueError(
-                "source_boundary_mode must be 'auto', 'layout', or 'finite'"
-            )
-        if finite_source_width_cells <= 0:
-            raise ValueError("finite_source_width_cells must be positive")
         self.protected_points = tuple(protected_points)
         self.source_volumes = tuple(source_volumes)
         _source_bounds(self.source_volumes)
@@ -487,8 +407,6 @@ class AdaptiveAdjointChunkBalancer:
         self.imbalance_threshold = float(imbalance_threshold)
         self.protected_gap_cells = float(protected_gap_cells)
         self.min_chunk_cells = int(min_chunk_cells)
-        self.source_boundary_mode = source_boundary_mode
-        self.finite_source_width_cells = float(finite_source_width_cells)
         self.last_report: Optional[AdaptiveChunkBalanceReport] = None
         self.last_source_boundary_decision: Optional[AdaptiveSourceBoundaryDecision] = (
             None
@@ -533,74 +451,30 @@ class AdaptiveAdjointChunkBalancer:
         simulation_spec,
         *,
         adjoint_source_positions: Sequence[mp.Vector3] = (),
-        adjoint_source_size: Optional[mp.Vector3] = None,
-        adjoint_source_amplitude: complex = 1.0,
-        adjoint_source_sizes: Optional[Sequence[mp.Vector3]] = None,
-        adjoint_source_amplitudes: Optional[Sequence[complex]] = None,
         indexed_source_mask: Optional[Sequence[bool]] = None,
         forward_sources: Sequence[mp.Source] = (),
     ) -> AdaptiveSourceBoundaryDecision:
         """Project Meep's native topology and resolve adjoint-source boundaries.
 
         In MPI, `simulation_spec.chunk_layout` must initially be unset. This
-        method assigns the projected layout to that attribute. Returned source
-        settings follow the order of `adjoint_source_positions`. Plural
-        source-setting arguments override their shared singular counterparts.
+        method assigns the projected layout to that attribute.
 
         Args:
             simulation_spec: Simulation specification to probe and update.
             adjoint_source_positions: Target positions for the adjoint sources.
-            adjoint_source_size: Shared source size used when
-                `adjoint_source_sizes` is omitted.
-            adjoint_source_amplitude: Shared source amplitude used when
-                `adjoint_source_amplitudes` is omitted.
-            adjoint_source_sizes: Optional per-target source sizes.
-            adjoint_source_amplitudes: Optional per-target source amplitudes.
             indexed_source_mask: Optional per-target flags. `True` marks an
                 exact zero-size indexed source that does not impose a geometric
                 chunk-boundary constraint.
             forward_sources: Resolved forward Meep sources. Ordinary `Source`
-                instances and subclasses constrain zero-extent split axes;
-                `IndexedSource` instances are excluded.
+                instances and subclasses constrain zero-extent split axes. This excludes `IndexedSource` instances.
 
         Returns:
-            Effective chunk layout and per-target adjoint-source settings.
+            The selected layout and the reason for the decision.
         """
         positions = tuple(adjoint_source_positions)
         forward_source_volumes = _forward_source_volumes(forward_sources)
-        cylindrical = _is_cylindrical(simulation_spec)
-        if cylindrical and self.source_boundary_mode == "finite":
-            raise ValueError(
-                "cylindrical adaptive balancing does not support finite "
-                "adjoint-source regularization"
-            )
-        if adjoint_source_sizes is None:
-            base_size = (
-                adjoint_source_size if adjoint_source_size is not None else mp.Vector3()
-            )
-            base_sizes = tuple(
-                mp.Vector3(base_size.x, base_size.y, base_size.z) for _ in positions
-            )
-        else:
-            if len(adjoint_source_sizes) != len(positions):
-                raise ValueError(
-                    "adjoint_source_sizes must match adjoint_source_positions"
-                )
-            base_sizes = tuple(
-                mp.Vector3(size.x, size.y, size.z) for size in adjoint_source_sizes
-            )
-        if adjoint_source_amplitudes is None:
-            base_amplitudes = tuple(
-                complex(adjoint_source_amplitude) for _ in positions
-            )
-        else:
-            if len(adjoint_source_amplitudes) != len(positions):
-                raise ValueError(
-                    "adjoint_source_amplitudes must match " "adjoint_source_positions"
-                )
-            base_amplitudes = tuple(
-                complex(amplitude) for amplitude in adjoint_source_amplitudes
-            )
+        dimensions = _meep_dimensions(simulation_spec)
+        cylindrical = dimensions == mp.CYLINDRICAL
         if indexed_source_mask is None:
             indexed_source_mask = tuple(cylindrical for _ in positions)
         else:
@@ -613,20 +487,8 @@ class AdaptiveAdjointChunkBalancer:
             ):
                 raise ValueError("indexed_source_mask values must be boolean")
             indexed_source_mask = tuple(bool(value) for value in indexed_source_mask)
-        if any(
-            indexed and not np.array_equal(_vector_array(size), np.zeros(3))
-            for indexed, size in zip(indexed_source_mask, base_sizes)
-        ):
-            raise ValueError("indexed adjoint sources require zero source size")
-        if self.source_boundary_mode == "finite" and any(indexed_source_mask):
-            raise ValueError(
-                "indexed adjoint sources are incompatible with finite "
-                "source-boundary handling"
-            )
         signature = (
             tuple(tuple(_vector_array(position)) for position in positions),
-            tuple(tuple(_vector_array(size)) for size in base_sizes),
-            base_amplitudes,
             indexed_source_mask,
             tuple(
                 (
@@ -647,42 +509,22 @@ class AdaptiveAdjointChunkBalancer:
                 )
             return self.last_source_boundary_decision
 
+        adjoint_volumes = tuple(
+            mp.Volume(center=position)
+            for position, indexed in zip(positions, indexed_source_mask)
+            if not indexed
+        )
         if mp.count_processors() <= 1:
-            if self.source_boundary_mode == "finite":
-                source_sizes, source_amplitudes, changed_axes = (
-                    self._regularize_adjoint_sources(
-                        base_sizes,
-                        base_amplitudes,
-                        tuple(
-                            ("x", "y", "z")[: _simulation_dimensions(simulation_spec)]
-                            for _ in positions
-                        ),
-                        dimensions=_simulation_dimensions(simulation_spec),
-                        resolution=float(simulation_spec.resolution),
-                    )
-                )
-                method = "finite"
-                reason = "finite adjoint sources selected by policy"
-            else:
-                source_sizes = base_sizes
-                source_amplitudes = base_amplitudes
-                changed_axes = tuple(() for _ in positions)
-                method = "serial"
-                reason = "single process run does not require source-boundary handling"
             decision = AdaptiveSourceBoundaryDecision(
-                method=method,
-                reason=reason,
+                method="serial",
+                reason="single process run does not require source-boundary handling",
                 chunk_layout=simulation_spec.chunk_layout,
-                source_sizes=source_sizes,
-                source_amplitudes=source_amplitudes,
-                changed_axes=changed_axes,
             )
             self._cache_source_boundary_decision(
                 simulation_spec,
                 signature,
                 decision,
-                positions,
-                indexed_source_mask,
+                adjoint_volumes,
                 forward_source_volumes,
             )
             return decision
@@ -700,7 +542,7 @@ class AdaptiveAdjointChunkBalancer:
                 raise RuntimeError(
                     "initialized Meep simulation did not expose a BinaryPartition"
                 )
-            native_layout = copy.deepcopy(native_layout)
+            layout = copy.deepcopy(native_layout)
             _validate_partition_owners(
                 native_layout,
                 probe.structure.get_chunk_owners(),
@@ -712,159 +554,45 @@ class AdaptiveAdjointChunkBalancer:
                 resolution,
                 cylindrical=cylindrical,
             )
-            protected = _point_bounds(self.protected_points)
-            permanent_sources = _source_bounds(
-                (*self.source_volumes, *forward_source_volumes)
-            )
-            layout_indices = tuple(
-                index
-                for index, indexed in enumerate(indexed_source_mask)
-                if not indexed
-            )
-            layout_positions = tuple(positions[index] for index in layout_indices)
-
-            def project(source_sizes, initial_layout=None):
-                layout = copy.deepcopy(
-                    native_layout if initial_layout is None else initial_layout
-                )
-                previous = copy.deepcopy(layout)
-                layout_sizes = (
-                    ()
-                    if not source_sizes
-                    else tuple(source_sizes[index] for index in layout_indices)
-                )
-                adjoint_volumes = _source_volumes(layout_positions, layout_sizes)
-                sources = _combine_bounds(
-                    permanent_sources,
-                    _source_bounds(adjoint_volumes),
-                )
+            try:
                 self._constrain_partition(
                     layout,
-                    previous,
+                    native_layout,
                     low=low,
                     high=high,
                     resolution=resolution,
-                    protected=protected,
-                    sources=sources,
-                    active_axes=(0, 2) if cylindrical else (0, 1, 2),
-                )
-                return layout
-
-            if self.source_boundary_mode == "finite":
-                finite_axes = tuple(
-                    _axis_name(axis).lower() for axis in _partition_axes(native_layout)
-                )
-                source_sizes, source_amplitudes, changed_axes = (
-                    self._regularize_adjoint_sources(
-                        base_sizes,
-                        base_amplitudes,
-                        tuple(finite_axes for _ in positions),
-                        dimensions=_simulation_dimensions(simulation_spec),
-                        resolution=resolution,
-                    )
-                )
-                layout = project(source_sizes)
-                method = "finite"
-                reason = "finite adjoint sources selected by policy"
-            else:
-                try:
-                    layout = project(base_sizes)
-                    source_sizes = base_sizes
-                    source_amplitudes = base_amplitudes
-                    changed_axes = tuple(() for _ in positions)
-                    method = "layout"
-                    reason = (
-                        "indexed adjoint sources require no " "boundary regularization"
-                        if all(indexed_source_mask)
-                        else (
-                            "Meep-native chunk boundaries avoid non-indexed "
-                            "adjoint sources"
+                    protected=_point_bounds(self.protected_points),
+                    sources=_source_bounds(
+                        (
+                            *self.source_volumes,
+                            *forward_source_volumes,
+                            *adjoint_volumes,
                         )
-                    )
-                except ValueError as source_error:
-                    if cylindrical:
-                        raise ValueError(
-                            "Meep-native cylindrical chunk topology cannot "
-                            "satisfy permanent boundary constraints"
-                        ) from source_error
-                    if self.source_boundary_mode == "layout":
-                        if all(indexed_source_mask):
-                            raise ValueError(
-                                "Meep-native chunk topology cannot satisfy "
-                                "permanent boundary constraints"
-                            ) from source_error
-                        raise ValueError(
-                            "Meep-native chunk topology cannot place all adjoint "
-                            "sources safely"
-                        ) from source_error
-                    try:
-                        permanent_layout = project(())
-                    except ValueError as permanent_error:
-                        raise ValueError(
-                            "Meep-native chunk topology cannot satisfy structural "
-                            "or permanent source-boundary constraints"
-                        ) from permanent_error
-                    layout_conflict_axes = self._conflicting_source_axes(
-                        permanent_layout,
-                        low=low,
-                        high=high,
-                        resolution=resolution,
-                        sources=_source_bounds(
-                            _source_volumes(
-                                layout_positions,
-                                tuple(base_sizes[index] for index in layout_indices),
-                            )
-                        ),
-                    )
-                    layout_conflicts = iter(layout_conflict_axes)
-                    conflict_axes = tuple(
-                        () if indexed else next(layout_conflicts)
-                        for indexed in indexed_source_mask
-                    )
-                    if not any(conflict_axes):
-                        raise ValueError(
-                            "Meep-native chunk topology cannot satisfy source "
-                            "constraints with finite-source fallback"
-                        ) from source_error
-                    source_sizes, source_amplitudes, changed_axes = (
-                        self._regularize_adjoint_sources(
-                            base_sizes,
-                            base_amplitudes,
-                            conflict_axes,
-                            dimensions=_simulation_dimensions(simulation_spec),
-                            resolution=resolution,
-                        )
-                    )
-                    try:
-                        layout = project(source_sizes, permanent_layout)
-                    except ValueError as finite_error:
-                        raise ValueError(
-                            "finite adjoint sources cannot satisfy the "
-                            "Meep-native chunk topology"
-                        ) from finite_error
-                    method = "finite"
-                    reason = (
-                        "Meep-native layout required finite adjoint-source "
-                        "regularization"
-                    )
+                    ),
+                    active_axes=_MEEP_AXES[dimensions],
+                )
+            except ValueError as exc:
+                raise ValueError(
+                    "Meep-native chunk topology cannot satisfy boundary constraints"
+                ) from exc
         finally:
             probe.reset_meep()
 
         simulation_spec.chunk_layout = layout
         decision = AdaptiveSourceBoundaryDecision(
-            method=method,
-            reason=reason,
+            method="layout",
+            reason=(
+                "indexed adjoint sources impose no chunk-boundary constraints"
+                if all(indexed_source_mask)
+                else "Meep-native chunk boundaries avoid non-indexed adjoint sources"
+            ),
             chunk_layout=layout,
-            source_sizes=tuple(source_sizes),
-            source_amplitudes=tuple(source_amplitudes),
-            changed_axes=tuple(changed_axes),
         )
         self._cache_source_boundary_decision(
             simulation_spec,
             signature,
             decision,
-            positions,
-            indexed_source_mask,
+            adjoint_volumes,
             forward_source_volumes,
         )
         return decision
@@ -874,29 +602,14 @@ class AdaptiveAdjointChunkBalancer:
         simulation_spec,
         signature,
         decision: AdaptiveSourceBoundaryDecision,
-        positions: Sequence[mp.Vector3],
-        indexed_source_mask: Sequence[bool],
+        adjoint_volumes: Sequence[mp.Volume],
         forward_source_volumes: Sequence[mp.Volume],
     ) -> None:
         self._prepared_simulation_spec = simulation_spec
         self._prepared_source_signature = signature
         self.last_source_boundary_decision = decision
         self._effective_forward_source_volumes = tuple(forward_source_volumes)
-        self._effective_source_volumes = _source_volumes(
-            tuple(
-                position
-                for position, indexed in zip(positions, indexed_source_mask)
-                if not indexed
-            ),
-            tuple(
-                size
-                for size, indexed in zip(
-                    decision.source_sizes,
-                    indexed_source_mask,
-                )
-                if not indexed
-            ),
-        )
+        self._effective_source_volumes = tuple(adjoint_volumes)
 
     @staticmethod
     def _gather_rank_times(local_seconds: float) -> np.ndarray:
@@ -951,83 +664,6 @@ class AdaptiveAdjointChunkBalancer:
         if not np.any(supplied):
             return None
         return np.asarray(group_times[:, 0].real, dtype=float)
-
-    def _regularize_adjoint_sources(
-        self,
-        base_sizes: Sequence[mp.Vector3],
-        base_amplitudes: Sequence[complex],
-        source_axes: Sequence[Sequence[str]],
-        *,
-        dimensions: int,
-        resolution: float,
-    ):
-        sizes = []
-        amplitudes = []
-        changed_axes = []
-        for base_size, base_amplitude, axes in zip(
-            base_sizes,
-            base_amplitudes,
-            source_axes,
-        ):
-            size, amplitude, changed = regularize_source_size_and_amplitude(
-                base_size,
-                base_amplitude,
-                dimensions=dimensions,
-                resolution=resolution,
-                width_cells=self.finite_source_width_cells,
-                axes=axes,
-            )
-            sizes.append(size)
-            amplitudes.append(complex(amplitude))
-            changed_axes.append(changed)
-        return tuple(sizes), tuple(amplitudes), tuple(changed_axes)
-
-    def _conflicting_source_axes(
-        self,
-        partition: mp.BinaryPartition,
-        *,
-        low: np.ndarray,
-        high: np.ndarray,
-        resolution: float,
-        sources: np.ndarray,
-    ) -> Tuple[Tuple[str, ...], ...]:
-        conflicts = [[] for _ in range(sources.shape[0])]
-        tolerance = 1e-12
-        protected_gap = max(self.protected_gap_cells / resolution, tolerance)
-
-        def collect(node, node_low, node_high):
-            if node.proc_id is not None:
-                return
-            axis_index = _axis_index(node.split_dir)
-            source_extent = sources[:, 1, axis_index] - sources[:, 0, axis_index]
-            axis_sensitive = np.isclose(source_extent, 0.0)
-            crosses_region = np.ones(sources.shape[0], dtype=bool)
-            for other_axis in range(3):
-                if other_axis == axis_index:
-                    continue
-                crosses_region &= (
-                    sources[:, 1, other_axis] >= node_low[other_axis] - tolerance
-                ) & (sources[:, 0, other_axis] <= node_high[other_axis] + tolerance)
-            blocked = (
-                axis_sensitive
-                & crosses_region
-                & (node.split_pos > sources[:, 0, axis_index] - protected_gap)
-                & (node.split_pos < sources[:, 1, axis_index] + protected_gap)
-            )
-            axis_name = _axis_name(node.split_dir).lower()
-            for source_index in np.flatnonzero(blocked):
-                if axis_name not in conflicts[source_index]:
-                    conflicts[source_index].append(axis_name)
-
-            left_high = node_high.copy()
-            left_high[axis_index] = node.split_pos
-            right_low = node_low.copy()
-            right_low[axis_index] = node.split_pos
-            collect(node.left, node_low, left_high)
-            collect(node.right, right_low, node_high)
-
-        collect(partition, low, high)
-        return tuple(tuple(axes) for axes in conflicts)
 
     def _constrain_partition(
         self,
@@ -1253,7 +889,7 @@ class AdaptiveAdjointChunkBalancer:
                 max_to_mean=imbalance,
                 moved_boundaries=moved,
                 applied=moved > 0,
-                reason="observed rank work regressed; restored best chunk layout",
+                reason="restored best chunk layout after observed rank work regressed",
                 critical_path_seconds=topology_score,
                 topology=topology_label,
                 next_topology=_topology_label(selected),
@@ -1291,7 +927,7 @@ class AdaptiveAdjointChunkBalancer:
         freeze_reason = None
         if maximum_observed:
             freeze_reason = (
-                "maximum calibration observations reached; best layout is frozen"
+                "maximum calibration observations reached. The best layout is frozen"
             )
         elif balanced_converged:
             freeze_reason = "rank workload converged within the imbalance threshold"
@@ -1338,7 +974,8 @@ class AdaptiveAdjointChunkBalancer:
         chunk_volumes = sim.structure.get_chunk_volumes()
         chunk_owners = sim.structure.get_chunk_owners()
         _validate_partition_owners(current_layout, chunk_owners)
-        cylindrical = _is_cylindrical(sim)
+        dimensions = _meep_dimensions(sim)
+        cylindrical = dimensions == mp.CYLINDRICAL
         low, high = _cell_bounds(
             sim.cell_size,
             sim.geometry_center,
@@ -1387,7 +1024,7 @@ class AdaptiveAdjointChunkBalancer:
                 resolution=float(sim.resolution),
                 protected=protected,
                 sources=sources,
-                active_axes=(0, 2) if cylindrical else (0, 1, 2),
+                active_axes=_MEEP_AXES[dimensions],
             )
         except ValueError as exc:
             self.last_report = AdaptiveChunkBalanceReport(

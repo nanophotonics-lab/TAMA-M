@@ -7,9 +7,8 @@ python/tests/test_adjoint_jax.py::WrapperTest::test_wrapper_gradients.
 The geometry, materials, resolution 20, design shape (20, 10), six frequency,
 source and port conditions, initial density 0.5, five perturbations of scale
 1e-4, mean modal-power ratio, and original infinity-norm tolerance 0.025 are
-retained (0.1 in single precision). TAMA MultiTDAObjective and scalarization
-replace MeepJaxWrapper;
-both the numerator and the design-dependent denominator are differentiated.
+retained (0.1 in single precision). BroadbandTDAObjective differentiates both
+the numerator and the design-dependent denominator of the mean power ratio.
 
 TAMA records 500 time units instead of using upstream adaptive DFT decay,
 with sampling_interval=1 and explicit 51-point trapezoidal quadrature over
@@ -22,7 +21,7 @@ The data fixture contains the exact upstream expression
 1e-4*jax.random.normal(jax.random.PRNGKey(seed),(20,10)), seeds 0 through 4,
 generated with JAX 0.11.2 on CPU, jax_enable_x64=True,
 jax_default_prng_impl='threefry2x32', jax_threefry_partitionable=True.
-Upstream does not pin JAX's version or partitionable setting; these settings
+Upstream does not pin JAX's version or partitionable setting. These settings
 make this port reproducible without a runtime JAX dependency. Fixture SHA256:
 33aedfecd8e84a778aa893a6ec26e774e6db2dce6b5770e0447d15b458d8a22e.
 """
@@ -48,29 +47,29 @@ CASES = [
 ]
 
 
-def _modal_power(frequency):
-    def objective(history, dt):
-        phase = npa.exp(2j * npa.pi * frequency * npa.arange(history.shape[0]) * dt)
-        coefficient = npa.sum(history * phase) * dt / npa.sqrt(2 * npa.pi)
-        return npa.abs(coefficient) ** 2
-
-    return objective
+def _modal_power(history, dt, frequency):
+    phase = npa.exp(2j * npa.pi * frequency * npa.arange(history.shape[0]) * dt)
+    coefficient = npa.sum(history * phase) * dt / npa.sqrt(2 * npa.pi)
+    return npa.abs(coefficient) ** 2
 
 
 def _problem(frequencies, width, excite_port):
     silicon, silica = mp.Medium(index=3.4), mp.Medium(index=1.44)
-    grid = mp.MaterialGrid(mp.Vector3(20, 10), silica, silicon, grid_type="U_DEFAULT")
+    grid = mp.MaterialGrid(
+        mp.Vector3(20, 10),
+        silica,
+        silicon,
+    )
     geometry = [
         mp.Block(center=mp.Vector3(-1.5), size=mp.Vector3(2, 0.5, 0), material=silicon),
         mp.Block(center=mp.Vector3(1.5), size=mp.Vector3(2, 0.5, 0), material=silicon),
-        mp.Block(center=mp.Vector3(), size=mp.Vector3(1, 0.5, 0), material=grid),
+        mp.Block(size=mp.Vector3(1, 0.5, 0), material=grid),
     ]
     source = mp.EigenModeSource(
         mp.GaussianSource(
             frequency=float(np.mean(frequencies)),
             fwidth=float(np.mean(frequencies)) * width,
         ),
-        eig_band=1,
         direction=mp.NO_DIRECTION,
         eig_kpoint=mp.Vector3(1 if excite_port == 0 else -1),
         size=mp.Vector3(0, 2.5, 0),
@@ -83,10 +82,8 @@ def _problem(frequencies, width, excite_port):
         sources=[source],
         resolution=20,
     )
-    design = tm.DesignGrid(
-        grid, mp.Vector3(), mp.Vector3(1, 0.5, 0), (20, 10), silica, silicon
-    )
-    targets, callbacks = [], []
+    design = mp.Block(size=mp.Vector3(1, 0.5, 0), material=grid)
+    targets = []
     weights = np.full(51, 1 / 20)
     weights[[0, -1]] *= 0.5
     # Upstream order is s1p,s1m,s2p,s2m. Preserve even the unused channels.
@@ -99,7 +96,6 @@ def _problem(frequencies, width, excite_port):
                             mp.Vector3(center, y) for y in np.linspace(-1.25, 1.25, 51)
                         ),
                         normal=mp.Vector3(1 if forward else -1),
-                        mode=1,
                         mode_region=mp.Volume(
                             center=mp.Vector3(center), size=mp.Vector3(0, 2.5)
                         ),
@@ -108,26 +104,26 @@ def _problem(frequencies, width, excite_port):
                         spatial_weights=tuple(weights),
                     )
                 )
-                callbacks.append(_modal_power(float(frequency)))
     nfreq = len(frequencies)
     numerator, denominator = (2, 0) if excite_port == 0 else (1, 3)
 
-    def ratio(values):
-        powers = npa.reshape(values, (4, nfreq))
-        return npa.mean(powers[numerator] / powers[denominator])
+    def ratio(bands, dt):
+        ratios = [
+            _modal_power(bands[numerator * nfreq + i], dt, frequency)
+            / _modal_power(bands[denominator * nfreq + i], dt, frequency)
+            for i, frequency in enumerate(frequencies)
+        ]
+        return npa.mean(npa.stack(ratios))
 
-    return tm.MultiTDAObjective(
+    return tm.BroadbandTDAObjective(
         design=design,
         simulation=simulation,
         targets=targets,
         t_final=500,
-        sampling_interval=1,
         chunk_balancer=None,
         wavelength_bands=[(1.5, 1.6)] * len(targets),
-        weights=[1.0] * len(targets),
         kernel_length=1,
-        fom_fn=callbacks,
-        scalarization_fn=ratio,
+        objective=ratio,
     )
 
 
@@ -147,7 +143,7 @@ def test_upstream_port_ratio_gradient(name, bounds, nfreq, width, excite_port):
     frequencies = np.linspace(*bounds, nfreq)
     problem = _problem(frequencies, width, excite_port)
     x = np.full((20, 10), 0.5)
-    value, gradient = problem.evaluate(x.ravel(), need_gradient=True)
+    value, gradient = problem.evaluate(x.ravel())
     projections, differences = [], []
     for perturbation in perturbations:
         shifted = problem.fom((x + perturbation).ravel())

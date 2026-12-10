@@ -1,24 +1,19 @@
-# TAMA-M: Time-domain Adjoint with Memory-efficient Acceleration for Meep
+# TAMA-M
 
-TAMA-M provides time-domain adjoint optimization with Meep. The Python package and
-Meep native sampler are built separately. This documentation describes the
-`0.7.0a1` alpha.
+TAMA-M computes gradients of time-domain objectives with Meep. Start with [installation](installation.md) to run the two-band point example, or see the [Python API](api.md) to set up a design and choose an objective.
 
 ```{toctree}
 :maxdepth: 2
 
 installation
 api
-project-layout
-design-gradients
-fabrication
 targets
 tda-objective
-multi-tda-objective
+broadband-tda-objective
+design-gradients
+fabrication
 mpi
 running-and-testing
 troubleshooting
+project-layout
 ```
-
-The design-gradient, fabrication, target, objective and MPI guides describe the
-Meep numerical conventions.

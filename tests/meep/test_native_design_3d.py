@@ -1,3 +1,4 @@
+from _objective_test_helpers import custom_make_spec
 import meep as mp
 import numpy as np
 import pytest
@@ -9,7 +10,7 @@ from tama_m.sampling_grid import NativeDesignField
 def _make_3d_problem(
     component=mp.Ex,
     objective_kind="tda",
-    finite_adjoint_source=False,
+    adaptive_layout=False,
     regional_target=False,
     flux_target=False,
     eigenmode_target=False,
@@ -17,22 +18,16 @@ def _make_3d_problem(
     chunk_layout=None,
     t_final=12.0,
     sampling_interval=1,
+    shape=(2, 2, 2),
+    meep_region=False,
 ):
     resolution = 12
     air = mp.Medium(epsilon=1.0)
     dielectric = mp.Medium(epsilon=4.0)
-    shape = (2, 2, 2)
     center = mp.Vector3(0.037, -0.041, 0.029)
     size = mp.Vector3(0.52, 0.46, 0.42)
     material_grid = mp.MaterialGrid(mp.Vector3(*shape), air, dielectric)
-    design = tm.DesignGrid(
-        material_grid=material_grid,
-        center=center,
-        size=size,
-        shape=shape,
-        background=air,
-        design_material=dielectric,
-    )
+    design = mp.Block(center=center, size=size, material=material_grid)
     source = [
         mp.Source(
             mp.GaussianSource(frequency=0.7, fwidth=0.5),
@@ -40,13 +35,7 @@ def _make_3d_problem(
             center=mp.Vector3(-0.72, -0.18, 0.11),
         )
     ]
-    geometry = [
-        mp.Block(
-            center=center,
-            size=size,
-            material=material_grid,
-        )
-    ]
+    geometry = [design]
     if eigenmode_target:
         geometry.append(
             mp.Block(
@@ -64,8 +53,6 @@ def _make_3d_problem(
         eps_averaging=False,
         chunk_layout=chunk_layout,
     )
-    adjoint_source_size = mp.Vector3()
-    adjoint_source_amplitude = 1.0
     resolved_target_position = (
         mp.Vector3(0.71, 0.23, -0.13) if target_position is None else target_position
     )
@@ -93,52 +80,60 @@ def _make_3d_problem(
             )
             if flux_target
             else (
-                tm.FieldRegionTarget(
+                tm.FieldTarget(
                     positions=target_positions,
                     component=component,
                     sample_shape=(2,),
-                    spatial_weights=(0.8, 1.2),
-                    adjoint_source_amplitude=adjoint_source_amplitude,
                 )
                 if regional_target
-                else tm.PointTarget(
-                    position=resolved_target_position,
+                else tm.FieldTarget(
+                    positions=resolved_target_position,
                     component=component,
-                    adjoint_source_size=adjoint_source_size,
-                    adjoint_source_amplitude=adjoint_source_amplitude,
                 )
             )
         )
     )
+    if meep_region:
+        from meep.adjoint import DesignRegion
+
+        design = DesignRegion(material_grid, volume=mp.Volume(center=center, size=size))
     common = dict(
         design=design,
         simulation=simulation,
         t_final=t_final,
         dt=0.5 / resolution,
         sampling_interval=sampling_interval,
-        chunk_balancer=(
-            tm.AdaptiveAdjointChunkBalancer(source_boundary_mode="finite")
-            if finite_adjoint_source
-            else None
-        ),
+        chunk_balancer=(tm.AdaptiveAdjointChunkBalancer() if adaptive_layout else None),
     )
     if objective_kind == "tda":
         objective = tm.TDAObjective(target=target, **common)
     else:
-        objective = tm.MultiTDAObjective(
+        objective = tm.BroadbandTDAObjective(
             targets=[target],
             wavelength_bands=[(1.1, 2.0)],
-            weights=[1.0],
             kernel_length=31,
-            pixel_chunk="auto",
             **common,
         )
     return objective, simulation
 
 
+@pytest.mark.parametrize("objective_kind", ["tda", "multi"], ids=["tda", "broadband"])
+def test_meep_design_region_with_single_z_weight_matches_geometry_block(objective_kind):
+    settings = dict(objective_kind=objective_kind, shape=(3, 2, 1))
+    reference, _ = _make_3d_problem(**settings)
+    from_meep, _ = _make_3d_problem(meep_region=True, **settings)
+    rho = np.linspace(0.25, 0.75, 6)
+    value, gradient = reference.fom_and_grad(rho)
+    meep_value, meep_gradient = from_meep.fom_and_grad(rho)
+    assert from_meep._design.shape == (3, 2, 1)
+    assert np.linalg.norm(gradient) > 1e-8
+    assert meep_value == pytest.approx(value, rel=1e-12)
+    np.testing.assert_allclose(meep_gradient, gradient, rtol=1e-12, atol=1e-14)
+
+
 def _make_3d_gamma_periodic_multi_problem(
     *,
-    reuse_simulation,
+    custom_make=False,
     full_cell=False,
 ):
     resolution = 10
@@ -154,18 +149,11 @@ def _make_3d_gamma_periodic_multi_problem(
         center = mp.Vector3(0.03, -0.04, 0.02)
         size = mp.Vector3(0.50, 0.46, 0.40)
     material_grid = mp.MaterialGrid(mp.Vector3(*shape), air, dielectric)
-    design = tm.DesignGrid(
-        material_grid=material_grid,
-        center=center,
-        size=size,
-        shape=shape,
-        background=air,
-        design_material=dielectric,
-    )
+    design = mp.Block(center=center, size=size, material=material_grid)
     simulation = tm.SimulationSpec(
         cell_size=cell_size,
         boundary_layers=[mp.PML(0.3, direction=mp.Z)],
-        geometry=[mp.Block(center=center, size=size, material=material_grid)],
+        geometry=[design],
         sources=[
             mp.Source(
                 mp.GaussianSource(frequency=0.7, fwidth=0.5),
@@ -176,26 +164,24 @@ def _make_3d_gamma_periodic_multi_problem(
         ],
         resolution=resolution,
         courant=0.125,
-        dimensions=3,
         eps_averaging=False,
         k_point=mp.Vector3(),
     )
-    objective = tm.MultiTDAObjective(
+    if custom_make:
+        custom_make_spec(simulation)
+    objective = tm.BroadbandTDAObjective(
         design=design,
         simulation=simulation,
         targets=[
-            tm.PointTarget(
-                position=mp.Vector3(0.11, -0.07, 0.65),
+            tm.FieldTarget(
+                positions=mp.Vector3(0.11, -0.07, 0.65),
                 component=mp.Ex,
             )
         ],
         t_final=24.0,
         dt=0.125 / resolution,
         wavelength_bands=[(1.1, 2.0)],
-        weights=[1.0],
         kernel_length=31,
-        pixel_chunk="auto",
-        reuse_simulation=reuse_simulation,
         chunk_balancer=None,
     )
     return objective
@@ -215,14 +201,7 @@ def _make_3d_gamma_periodic_rgb_flux_problem():
         air,
         dielectric,
     )
-    design = tm.DesignGrid(
-        material_grid=material_grid,
-        center=design_center,
-        size=design_size,
-        shape=shape,
-        background=air,
-        design_material=dielectric,
-    )
+    design = mp.Block(center=design_center, size=design_size, material=material_grid)
     detector_z = -0.55
     detector_centers = (-0.55, 0.0, 0.55)
     detector_width = 0.32
@@ -253,11 +232,7 @@ def _make_3d_gamma_periodic_rgb_flux_problem():
                 size=mp.Vector3(cell_size.x, cell_size.y, 1.2),
                 material=substrate,
             ),
-            mp.Block(
-                center=design_center,
-                size=design_size,
-                material=material_grid,
-            ),
+            design,
         ],
         sources=[
             mp.Source(
@@ -269,11 +244,10 @@ def _make_3d_gamma_periodic_rgb_flux_problem():
         ],
         resolution=resolution,
         courant=0.125,
-        dimensions=3,
         eps_averaging=False,
         k_point=mp.Vector3(),
     )
-    return tm.MultiTDAObjective(
+    return tm.BroadbandTDAObjective(
         design=design,
         simulation=simulation,
         targets=targets,
@@ -285,25 +259,20 @@ def _make_3d_gamma_periodic_rgb_flux_problem():
             (1.35, 1.65),
             (1.65, 2.0),
         ],
-        weights=[1.0, 1.0, 1.0],
         kernel_length=401,
-        pixel_chunk="auto",
-        sampling_interval=1,
         chunk_balancer=None,
     )
 
 
 def test_design_grid_supports_3d_material_grid():
     objective, _ = _make_3d_problem()
-    design = objective.design
+    design = objective._design
 
     weights = np.linspace(0.1, 0.8, 8)
-    design.update_weights(weights)
+    design.material_grid.update_weights(weights)
 
     assert design.dimensions == 3
-    assert design.spacing == pytest.approx((0.26, 0.23, 0.21))
-    assert len(design.coords_z) == 2
-    assert design.cell_volume == pytest.approx(0.012558)
+    assert design.shape == (2, 2, 2)
     assert np.array_equal(design.material_grid.weights, weights)
 
 
@@ -318,7 +287,7 @@ def test_native_3d_plans_have_xyz_signatures():
             field = NativeDesignField(
                 sim,
                 component,
-                objective.design,
+                objective._design,
             )
             plans.append(field)
             assert field.local_size > 0
@@ -338,14 +307,14 @@ def test_native_3d_real_accumulation_matches_complex_path():
     complex_field = None
     try:
         sim.run(until=4.0)
-        real_field = NativeDesignField(sim, mp.Ex, objective.design)
-        complex_field = NativeDesignField(sim, mp.Ex, objective.design)
+        real_field = NativeDesignField(sim, mp.Ex, objective._design)
+        complex_field = NativeDesignField(sim, mp.Ex, objective._design)
         assert real_field.fields_are_real
 
         values = np.linspace(0.25, 1.25, real_field.local_size)
-        real_accumulator = np.zeros(objective.design.shape, dtype=np.float64)
+        real_accumulator = np.zeros(objective._design.shape, dtype=np.float64)
         complex_accumulator = np.zeros(
-            objective.design.shape,
+            objective._design.shape,
             dtype=np.complex128,
         )
         real_field.accumulate(values, real_accumulator)
@@ -365,13 +334,13 @@ def test_native_3d_real_accumulation_matches_complex_path():
 
 
 @pytest.mark.mpi2
-@pytest.mark.parametrize("reuse_simulation", [False, True])
+@pytest.mark.parametrize("custom_make", [False, True])
 def test_native_3d_gamma_periodic_multi_gradient_matches_directional_fd(
-    reuse_simulation,
+    custom_make,
 ):
     mp.verbosity(0)
     objective = _make_3d_gamma_periodic_multi_problem(
-        reuse_simulation=reuse_simulation,
+        custom_make=custom_make,
     )
     rng = np.random.default_rng(20260815)
     design = rng.uniform(0.2, 0.8, 8)
@@ -398,15 +367,15 @@ def test_native_3d_gamma_periodic_multi_gradient_matches_directional_fd(
 def test_native_3d_gamma_periodic_full_cell_seams_match_directional_fd():
     mp.verbosity(0)
     objective = _make_3d_gamma_periodic_multi_problem(
-        reuse_simulation=False,
+        custom_make=True,
         full_cell=True,
     )
     rng = np.random.default_rng(101)
-    design = rng.uniform(0.2, 0.8, np.prod(objective.design.shape))
+    design = rng.uniform(0.2, 0.8, np.prod(objective._design.shape))
 
     _, gradient = objective.fom_and_grad(design)
     for axis in (0, 1):
-        direction_grid = np.zeros(objective.design.shape)
+        direction_grid = np.zeros(objective._design.shape)
         lower = [slice(None)] * 3
         upper = [slice(None)] * 3
         lower[axis] = 0
@@ -435,7 +404,7 @@ def test_native_3d_gamma_periodic_full_cell_rgb_flux_matches_directional_fd():
     mp.verbosity(0)
     objective = _make_3d_gamma_periodic_rgb_flux_problem()
     rng = np.random.default_rng(20260816)
-    design = rng.uniform(0.2, 0.8, np.prod(objective.design.shape))
+    design = rng.uniform(0.2, 0.8, np.prod(objective._design.shape))
     direction = rng.uniform(-1.0, 1.0, design.size)
     direction /= np.linalg.norm(direction)
 
@@ -461,8 +430,6 @@ def test_native_3d_gamma_periodic_full_cell_rgb_flux_matches_directional_fd():
     )
 
     assert value > 0.0
-    assert np.all(np.asarray(objective.last_band_objectives) > 0.0)
-    np.testing.assert_array_equal(objective.last_band_coeffs, np.ones(3))
     assert objective.gradient_components == (mp.Ex, mp.Ey, mp.Ez)
     assert abs(finite_difference) > 1e-8
     assert np.sign(adjoint_derivative) == np.sign(finite_difference)
@@ -661,15 +628,16 @@ def test_native_3d_indexed_target_on_chunk_boundary_matches_directional_fd(
     assert relative_error < 0.01
 
 
+@pytest.mark.mpi2
 @pytest.mark.parametrize("objective_kind", ["tda", "multi"])
-def test_native_3d_one_cell_finite_adjoint_source_matches_directional_fd(
+def test_native_3d_adaptive_point_source_matches_directional_fd(
     objective_kind,
 ):
     mp.verbosity(0)
     objective, _ = _make_3d_problem(
         mp.Ex,
         objective_kind,
-        finite_adjoint_source=True,
+        adaptive_layout=True,
     )
     rng = np.random.default_rng(915)
     design = rng.uniform(0.2, 0.8, 8)
@@ -677,6 +645,8 @@ def test_native_3d_one_cell_finite_adjoint_source_matches_directional_fd(
     direction /= np.linalg.norm(direction)
 
     _, gradient = objective.fom_and_grad(design)
+    if mp.count_processors() > 1:
+        assert objective.last_source_boundary_decision.method == "layout"
     step = 2e-4
     finite_difference = (
         objective.fom(design + step * direction)
@@ -688,4 +658,4 @@ def test_native_3d_one_cell_finite_adjoint_source_matches_directional_fd(
     )
 
     assert np.sign(adjoint_derivative) == np.sign(finite_difference)
-    assert relative_error < 0.02
+    assert relative_error < 1.0e-6

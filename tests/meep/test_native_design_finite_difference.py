@@ -1,11 +1,12 @@
 from dataclasses import replace
 
+from _objective_test_helpers import custom_make_spec
 import meep as mp
 import numpy as np
 import pytest
 
 import tama_m as tm
-import tama_m.multi_tda_objective as multi_tda_module
+import tama_m.broadband_tda_objective as broadband_module
 import tama_m.tda_objective as tda_module
 from tama_m import native_sampler
 from tama_m.native_design import _forward_derivative_into
@@ -86,8 +87,8 @@ def _make_problem(
     component,
     sampling_interval=1,
     touch_pml=False,
-    reuse_simulation=False,
-    finite_adjoint_source=False,
+    custom_make=False,
+    adaptive_layout=False,
     regional_target=False,
     target_position=None,
     chunk_layout=None,
@@ -109,14 +110,7 @@ def _make_problem(
             mp.Vector3(0.0, 1.5) if touch_pml else mp.Vector3(1.5, center.y)
         )
     material_grid = mp.MaterialGrid(mp.Vector3(*shape), air, dielectric)
-    design = tm.DesignGrid(
-        material_grid=material_grid,
-        center=center,
-        size=size,
-        shape=shape,
-        background=air,
-        design_material=dielectric,
-    )
+    design = mp.Block(center=center, size=size, material=material_grid)
     source = [
         mp.Source(
             mp.GaussianSource(frequency=0.7, fwidth=0.4),
@@ -128,33 +122,29 @@ def _make_problem(
     simulation = tm.SimulationSpec(
         cell_size=mp.Vector3(6, 6),
         boundary_layers=[mp.PML(1.0)],
-        geometry=[mp.Block(center=center, size=size, material=material_grid)],
+        geometry=[design],
         sources=source,
         resolution=resolution,
         eps_averaging=False,
         chunk_layout=chunk_layout,
     )
-    adjoint_source_size = mp.Vector3()
-    adjoint_source_amplitude = 1.0
     target = (
-        tm.FieldRegionTarget(
+        tm.FieldTarget(
             positions=(
                 target_position + mp.Vector3(0.0, -0.13),
                 target_position + mp.Vector3(0.0, 0.11),
             ),
             component=component,
             sample_shape=(2,),
-            spatial_weights=(0.75, 1.25),
-            adjoint_source_amplitude=adjoint_source_amplitude,
         )
         if regional_target
-        else tm.PointTarget(
-            position=target_position,
+        else tm.FieldTarget(
+            positions=target_position,
             component=component,
-            adjoint_source_size=adjoint_source_size,
-            adjoint_source_amplitude=adjoint_source_amplitude,
         )
     )
+    if custom_make:
+        custom_make_spec(simulation)
     common = dict(
         design=design,
         simulation=simulation,
@@ -162,25 +152,17 @@ def _make_problem(
         dt=dt,
         sampling_interval=sampling_interval,
         history_dtype=history_dtype,
-        chunk_balancer=(
-            tm.AdaptiveAdjointChunkBalancer(source_boundary_mode="finite")
-            if finite_adjoint_source
-            else None
-        ),
+        chunk_balancer=(tm.AdaptiveAdjointChunkBalancer() if adaptive_layout else None),
     )
     if objective_kind == "tda":
         return tm.TDAObjective(
             target=target,
-            reuse_simulation=reuse_simulation,
             **common,
         )
-    return tm.MultiTDAObjective(
+    return tm.BroadbandTDAObjective(
         targets=[target],
         wavelength_bands=[(1.1, 2.0)],
-        weights=[1.0],
         kernel_length=101,
-        pixel_chunk=5,
-        reuse_simulation=True,
         target_history_block_size=target_history_block_size,
         **common,
     )
@@ -195,18 +177,11 @@ def _make_mixed_component_multi_problem(**kwargs):
     center = mp.Vector3(0.013, -0.017)
     size = mp.Vector3(0.237, 0.263)
     material_grid = mp.MaterialGrid(mp.Vector3(*shape), air, dielectric)
-    design = tm.DesignGrid(
-        material_grid=material_grid,
-        center=center,
-        size=size,
-        shape=shape,
-        background=air,
-        design_material=dielectric,
-    )
+    design = mp.Block(center=center, size=size, material=material_grid)
     simulation = tm.SimulationSpec(
         cell_size=mp.Vector3(6, 6),
         boundary_layers=[mp.PML(1.0)],
-        geometry=[mp.Block(center=center, size=size, material=material_grid)],
+        geometry=[design],
         sources=[
             mp.Source(
                 mp.GaussianSource(frequency=0.7, fwidth=0.4),
@@ -218,20 +193,17 @@ def _make_mixed_component_multi_problem(**kwargs):
         resolution=resolution,
         eps_averaging=False,
     )
-    return tm.MultiTDAObjective(
+    return tm.BroadbandTDAObjective(
         design=design,
         simulation=simulation,
         targets=[
-            tm.PointTarget(mp.Vector3(1.5, center.y + 0.35), mp.Ex),
-            tm.PointTarget(mp.Vector3(1.5, center.y - 0.15), mp.Ey),
+            tm.FieldTarget(mp.Vector3(1.5, center.y + 0.35), mp.Ex),
+            tm.FieldTarget(mp.Vector3(1.5, center.y - 0.15), mp.Ey),
         ],
         t_final=100.0,
         dt=dt,
         wavelength_bands=[(1.1, 1.5), (1.5, 2.0)],
-        weights=[1.0, 1.0],
         kernel_length=101,
-        pixel_chunk=5,
-        reuse_simulation=True,
         **kwargs,
     )
 
@@ -240,7 +212,6 @@ def _make_flux_problem(
     objective_kind,
     source_component=mp.Hz,
     *,
-    reuse_simulation=False,
     eigenmode_target=False,
     sampling_interval=1,
     target_history_block_size=None,
@@ -254,18 +225,11 @@ def _make_flux_problem(
     center = mp.Vector3(0.013, -0.017)
     size = mp.Vector3(0.237, 0.263)
     material_grid = mp.MaterialGrid(mp.Vector3(*shape), air, dielectric)
-    design = tm.DesignGrid(
-        material_grid=material_grid,
-        center=center,
-        size=size,
-        shape=shape,
-        background=air,
-        design_material=dielectric,
-    )
+    design = mp.Block(center=center, size=size, material=material_grid)
     simulation = tm.SimulationSpec(
         cell_size=mp.Vector3(6, 6),
         boundary_layers=[mp.PML(1.0)],
-        geometry=[mp.Block(center=center, size=size, material=material_grid)],
+        geometry=[design],
         sources=[
             mp.Source(
                 mp.GaussianSource(frequency=0.7, fwidth=0.4),
@@ -309,17 +273,14 @@ def _make_flux_problem(
         target=target,
         t_final=100.0,
         dt=dt,
-        reuse_simulation=reuse_simulation,
         sampling_interval=sampling_interval,
     )
     if objective_kind == "tda":
         return tm.TDAObjective(**common)
-    return tm.MultiTDAObjective(
+    return tm.BroadbandTDAObjective(
         targets=[common.pop("target")],
         wavelength_bands=[(1.1, 2.0)],
-        weights=[1.0],
         kernel_length=101,
-        pixel_chunk=5,
         target_history_block_size=target_history_block_size,
         **common,
     )
@@ -334,14 +295,14 @@ def test_native_2d_real_accumulation_matches_complex_path():
     complex_field = None
     try:
         sim.run(until=4.0)
-        real_field = NativeDesignField(sim, mp.Ez, objective.design)
-        complex_field = NativeDesignField(sim, mp.Ez, objective.design)
+        real_field = NativeDesignField(sim, mp.Ez, objective._design)
+        complex_field = NativeDesignField(sim, mp.Ez, objective._design)
         assert real_field.fields_are_real
 
         values = np.linspace(0.25, 1.25, real_field.local_size)
-        real_accumulator = np.zeros(objective.design.shape, dtype=np.float64)
+        real_accumulator = np.zeros(objective._design.shape, dtype=np.float64)
         complex_accumulator = np.zeros(
-            objective.design.shape,
+            objective._design.shape,
             dtype=np.complex128,
         )
         real_field.accumulate(values, real_accumulator)
@@ -353,9 +314,9 @@ def test_native_2d_real_accumulation_matches_complex_path():
         assert np.array_equal(real_accumulator, complex_accumulator.real)
         assert np.count_nonzero(complex_accumulator.imag) == 0
 
-        real_midpoint = np.zeros(objective.design.shape, dtype=np.float64)
+        real_midpoint = np.zeros(objective._design.shape, dtype=np.float64)
         complex_midpoint = np.zeros(
-            objective.design.shape,
+            objective._design.shape,
             dtype=np.complex128,
         )
         assert not real_field.accumulate_midpoint(values, real_midpoint)
@@ -385,11 +346,11 @@ def test_native_tda_reuse_matches_separate_simulations():
     separate_value, separate_gradient = _make_problem(
         "tda",
         mp.Ez,
+        custom_make=True,
     ).fom_and_grad(design)
     reused_value, reused_gradient = _make_problem(
         "tda",
         mp.Ez,
-        reuse_simulation=True,
     ).fom_and_grad(design)
 
     assert np.allclose(reused_value, separate_value, rtol=1.0e-12, atol=1.0e-12)
@@ -412,12 +373,12 @@ def test_native_real_adjoint_segments_preserve_existing_accumulator(midpoint):
         field = None
         try:
             sim.init_sim()
-            field = NativeDesignField(sim, mp.Ez, objective.design)
+            field = NativeDesignField(sim, mp.Ez, objective._design)
             assert field.fields_are_real
             history = np.arange(fine_step_count + 1, dtype=float)[:, None] * (
                 np.linspace(0.5, 1.5, field.local_size)[None, :]
             )
-            accumulator = np.full(np.prod(objective.design.shape), 0.25)
+            accumulator = np.full(np.prod(objective._design.shape), 0.25)
             start = fine_step_count
             for count in segment_sizes:
                 native_sampler.run_native_design_adjoint_segment(
@@ -471,7 +432,7 @@ def test_full_native_adjoint_loop_matches_python_reference(
         t_final=10.0,
     ).fom_and_grad(design)
 
-    objective_module = tda_module if objective_kind == "tda" else multi_tda_module
+    objective_module = tda_module if objective_kind == "tda" else broadband_module
     monkeypatch.setattr(
         objective_module,
         "_run_native_adjoint_loop",
@@ -585,7 +546,7 @@ def test_full_native_loop_rejects_adjoint_timestep_mismatch():
     objective = tm.TDAObjective(
         design=template.design,
         sim_factory=make_simulation,
-        target=tm.PointTarget(
+        target=tm.FieldTarget(
             mp.Vector3(1.5, template.design.center.y),
             mp.Ez,
         ),
@@ -859,15 +820,17 @@ def test_native_2d_field_region_matches_directional_fd(objective_kind):
     assert relative_error < 0.006
 
 
+@pytest.mark.mpi2
 @pytest.mark.parametrize("objective_kind", ["tda", "multi"])
-def test_native_2d_one_cell_finite_adjoint_source_matches_directional_fd(
+def test_native_2d_adaptive_point_source_matches_directional_fd(
     objective_kind,
 ):
     mp.verbosity(0)
     objective = _make_problem(
         objective_kind,
         mp.Ez,
-        finite_adjoint_source=True,
+        adaptive_layout=True,
+        target_position=mp.Vector3(0, 0.73),
     )
     rng = np.random.default_rng(740)
     design = rng.uniform(0.15, 0.85, 25)
@@ -875,6 +838,8 @@ def test_native_2d_one_cell_finite_adjoint_source_matches_directional_fd(
     direction /= np.linalg.norm(direction)
 
     _, gradient = objective.fom_and_grad(design)
+    if mp.count_processors() > 1:
+        assert objective.last_source_boundary_decision.method == "layout"
     step = 2e-4
     finite_difference = (
         objective.fom(design + step * direction)
@@ -886,7 +851,7 @@ def test_native_2d_one_cell_finite_adjoint_source_matches_directional_fd(
     )
 
     assert np.sign(adjoint_derivative) == np.sign(finite_difference)
-    assert relative_error < 0.02
+    assert relative_error < 1.0e-6
 
 
 def test_native_tez_nyquist_gradient_matches_directional_finite_difference():
@@ -916,7 +881,7 @@ def test_native_gradient_matches_fd_when_design_touches_pml_inner_edge():
     mp.verbosity(0)
     objective = _make_problem("tda", mp.Ez, touch_pml=True)
     rng = np.random.default_rng(902)
-    variable_count = int(np.prod(objective.design.shape))
+    variable_count = int(np.prod(objective._design.shape))
     design = rng.uniform(0.15, 0.85, variable_count)
     direction = rng.uniform(0.2, 1.0, variable_count)
     direction /= np.linalg.norm(direction)
@@ -991,7 +956,7 @@ def test_full_native_loop_accepts_rank_without_owned_design_points():
         native_field = NativeDesignField(
             simulation,
             mp.Ez,
-            objective.design,
+            objective._design,
         )
         zero_rank_count = int(mp.sum_to_all(int(native_field.local_size == 0)))
     finally:

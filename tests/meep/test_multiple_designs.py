@@ -1,5 +1,6 @@
 """Independent design regions share one forward/adjoint solve and flat gradients."""
 
+import autograd.numpy as npa
 import meep as mp
 import numpy as np
 import pytest
@@ -8,7 +9,13 @@ import tama_m as tm
 
 
 def _problem(
-    kind="single", *, averaging=False, sampling_interval=1, tensor=False, split=False
+    kind="single",
+    *,
+    averaging=False,
+    sampling_interval=1,
+    tensor=False,
+    split=False,
+    meep_regions=False,
 ):
     designs = []
     geometry = []
@@ -29,23 +36,15 @@ def _problem(
             do_averaging=averaging,
             beta=8 if averaging else 0,
         )
-        design = tm.DesignGrid(
-            grid,
-            center,
-            mp.Vector3(0.38, 0.64),
-            shape,
-            background=low,
-            design_material=high,
-        )
+        design = mp.Block(center=center, size=mp.Vector3(0.38, 0.64), material=grid)
         designs.append(design)
-        geometry.append(mp.Block(center=center, size=design.size, material=grid))
+        geometry.append(design)
     spec = tm.SimulationSpec(
         cell_size=mp.Vector3(2.6, 2.4),
         resolution=14,
         courant=0.25,
         boundary_layers=[mp.PML(0.35)],
         geometry=geometry,
-        dimensions=2,
         eps_averaging=averaging,
         chunk_layout=mp.BinaryPartition(data=[(mp.X, 0.0), 0, 1]) if split else None,
         sources=[
@@ -56,9 +55,17 @@ def _problem(
             )
         ],
     )
-    target = tm.PointTarget(mp.Vector3(0.82, 0.23), component=mp.Ez)
+    target = tm.FieldTarget(mp.Vector3(0.82, 0.23), component=mp.Ez)
+    regions = designs
+    if meep_regions:
+        from meep.adjoint import DesignRegion
+
+        regions = [
+            DesignRegion(d.material, volume=mp.Volume(center=d.center, size=d.size))
+            for d in designs
+        ]
     common = dict(
-        designs=designs,
+        designs=regions,
         simulation=spec,
         t_final=24,
         dt=0.25 / 14,
@@ -66,16 +73,27 @@ def _problem(
         chunk_balancer=None,
     )
     if kind == "multi":
-        objective = tm.MultiTDAObjective(
+        objective = tm.BroadbandTDAObjective(
             targets=[target],
             wavelength_bands=[(1.1, 2.0)],
-            weights=[1.0],
             kernel_length=31,
             **common,
         )
     else:
         objective = tm.TDAObjective(target=target, **common)
     return objective, designs
+
+
+@pytest.mark.parametrize("kind", ["single", "multi"], ids=["tda", "broadband"])
+def test_meep_design_regions_keep_gradient_order(kind):
+    reference, _ = _problem(kind)
+    from_meep, _ = _problem(kind, meep_regions=True)
+    rho = np.linspace(0.25, 0.75, 27)
+    value, gradient = reference.fom_and_grad(rho)
+    meep_value, meep_gradient = from_meep.fom_and_grad(rho)
+    assert np.linalg.norm(gradient[:12]) > 1e-8 and np.linalg.norm(gradient[12:]) > 1e-8
+    assert meep_value == pytest.approx(value, rel=1e-12)
+    np.testing.assert_allclose(meep_gradient, gradient, rtol=1e-12, atol=1e-14)
 
 
 @pytest.mark.parametrize("kind", ["single", "multi"])
@@ -90,15 +108,15 @@ def test_separated_designs_gradient_matches_each_region_finite_difference(
 
 def _check_region_derivatives(objective, designs):
     rng = np.random.default_rng(7107)
-    x = rng.uniform(0.25, 0.75, sum(int(np.prod(region.shape)) for region in designs))
+    x = rng.uniform(0.25, 0.75, sum(region.material.num_params for region in designs))
     value, gradient = objective.fom_and_grad(x)
     assert np.isfinite(value)
     assert gradient.shape == x.shape
     assert np.all(np.isfinite(gradient))
     for index, design in enumerate(designs):
         direction = np.zeros_like(x)
-        offset = sum(int(np.prod(region.shape)) for region in designs[:index])
-        size = int(np.prod(design.shape))
+        offset = sum(region.material.num_params for region in designs[:index])
+        size = design.material.num_params
         direction[offset : offset + size] = rng.uniform(-1, 1, size)
         direction /= np.linalg.norm(direction)
         adjoint = float(gradient @ direction)
@@ -117,6 +135,31 @@ def _check_region_derivatives(objective, designs):
         )
 
 
+def test_touching_decimal_voxels_can_use_independent_designs():
+    from tama_m.design_collection import _resolve_designs
+
+    def voxel(center, width):
+        grid = mp.MaterialGrid(mp.Vector3(1, 1, 1), mp.air, mp.Medium(index=2))
+        return mp.Block(
+            center=mp.Vector3(center),
+            size=mp.Vector3(width, 0.025, 0.025),
+            material=grid,
+        )
+
+    first = voxel(-0.10312500000000002, 0.024999999999999994)
+    second = voxel(-0.07812500000000003, 0.02500000000000001)
+    resolved = _resolve_designs(
+        None, (first, second), tm.SimulationSpec(cell_size=mp.Vector3(1, 1, 1))
+    )
+    assert [r.material_grid for r in resolved] == [first.material, second.material]
+    with pytest.raises(ValueError, match="must not overlap"):
+        _resolve_designs(
+            None,
+            (first, voxel(second.center.x - 1e-9, second.size.x)),
+            tm.SimulationSpec(cell_size=mp.Vector3(1, 1, 1)),
+        )
+
+
 @pytest.mark.parametrize("kind", ["single", "multi"])
 def test_multiple_designs_reject_wrong_flat_vector_length(kind):
     objective, _ = _problem(kind)
@@ -130,8 +173,10 @@ def test_multiple_designs_reject_wrong_flat_vector_length(kind):
 )
 def test_invalid_independent_designs_are_rejected(kind, invalid):
     _, designs = _problem(kind)
-    constructor = tm.TDAObjective if kind == "single" else tm.MultiTDAObjective
+    constructor = tm.TDAObjective if kind == "single" else tm.BroadbandTDAObjective
+    target = tm.FieldTarget(mp.Vector3(), mp.Ez)
     arguments = dict(designs=designs)
+    arguments["target" if kind == "single" else "targets"] = target
     if invalid == "both":
         arguments["design"] = designs[0]
         message = "either design or designs"
@@ -146,13 +191,10 @@ def test_invalid_independent_designs_are_rejected(kind, invalid):
         message = "must not overlap"
     else:
         low, high = mp.Medium(epsilon=1), mp.Medium(epsilon=4.2)
-        designs[1] = tm.DesignGrid(
-            mp.MaterialGrid(mp.Vector3(5, 3, 1), low, high),
-            designs[1].center,
-            mp.Vector3(0.38, 0.64, 0.2),
-            (5, 3, 1),
-            background=low,
-            design_material=high,
+        designs[1] = mp.Block(
+            center=designs[1].center,
+            size=mp.Vector3(0.38, 0.64, 0.2),
+            material=mp.MaterialGrid(mp.Vector3(5, 3, 2), low, high),
         )
         message = "same dimensions"
     with pytest.raises(ValueError, match=message):
@@ -221,10 +263,13 @@ def _multi_farfield_problem(**kwargs):
         targets=targets,
         t_final=24,
         chunk_balancer=None,
-        scalarization_fn=lambda values: (float(weights @ values), weights),
+        objective=lambda bands, dt: sum(
+            weight * 0.5 * npa.sum(npa.abs(field[..., :3]) ** 2)
+            for weight, field in zip(weights, bands)
+        ),
     )
     options.update(kwargs)
-    return tm.MultiTDAObjective(**options), weights
+    return tm.BroadbandTDAObjective(**options), weights
 
 
 def test_multi_farfield_targets_and_designs_share_one_adjoint(monkeypatch):
@@ -245,7 +290,10 @@ def test_multi_farfield_targets_and_designs_share_one_adjoint(monkeypatch):
         (1, 2, 6),
         (1, 3, 6),
     )
-    assert value == pytest.approx(weights @ objective.last_band_objectives, rel=1e-13)
+    powers = [
+        0.5 * np.sum(np.abs(field[..., :3]) ** 2) for field in objective.last_far_fields
+    ]
+    assert value == pytest.approx(weights @ powers, rel=1e-13)
     direction = np.random.default_rng(7108).normal(size=x.size)
     direction /= np.linalg.norm(direction)
     differences = [
@@ -258,39 +306,34 @@ def test_multi_farfield_targets_and_designs_share_one_adjoint(monkeypatch):
     )
 
 
-@pytest.mark.parametrize("invalid", ["bands", "kernel", "window", "history"])
-def test_multi_farfield_rejects_fir_settings(invalid):
+@pytest.mark.parametrize(
+    ("option", "value"),
+    [
+        ("wavelength_bands", [(1.1, 2)]),
+        ("kernel_length", 31),
+        ("kernel_window", "hann"),
+        ("target_history_block_size", 16),
+    ],
+)
+def test_multi_farfield_rejects_temporal_options(option, value):
     target = tm.Near2FarTarget(
         (mp.Near2FarRegion(center=mp.Vector3(0.72, 0), size=mp.Vector3(0, 1.4)),),
         (0.7,),
         (mp.Vector3(3, 0.4),),
     )
-    options = dict(targets=[target])
-    if invalid == "bands":
-        options["wavelength_bands"] = [(1.1, 2)]
-        message = "PC-FIR"
-    else:
-        if invalid == "kernel":
-            options["kernel_length"] = 31
-        elif invalid == "window":
-            options["kernel_window"] = "hann"
-        else:
-            options["target_history_block_size"] = 16
-        message = "PC-FIR"
-    with pytest.raises(ValueError, match=message):
-        tm.MultiTDAObjective(**options)
+    with pytest.raises(
+        ValueError, match="Near2FarTarget-only objectives use discrete frequencies"
+    ):
+        tm.BroadbandTDAObjective(targets=[target], **{option: value})
 
 
-def test_multi_farfield_autograd_scalarization_and_distinct_callbacks():
-    import autograd.numpy as npa
-
+def test_multi_farfield_joint_gradient_matches_finite_difference():
     mp.verbosity(0)
     objective, _ = _multi_farfield_problem(
-        fom_fn=[
-            lambda f, dt: npa.real(f[0, 0, 2] * (0.7 + 0.3j)),
-            lambda f, dt: npa.sum(npa.abs(f[..., :3]) ** 2),
-        ],
-        scalarization_fn=lambda values: values[0] ** 2 + 0.7 * values[1],
+        objective=lambda bands, dt: (
+            npa.real(bands[0][0, 0, 2] * (0.7 + 0.3j)) ** 2
+            + 0.7 * npa.sum(npa.abs(bands[1][..., :3]) ** 2)
+        ),
     )
     x = np.random.default_rng(7107).uniform(0.25, 0.75, 27)
     _, gradient = objective.fom_and_grad(x)
@@ -313,25 +356,30 @@ def test_independent_designs_reject_rotated_block(kind):
         objective.fom_and_grad(np.full(27, 0.5))
 
 
-def test_multi_farfield_manual_callbacks_match_automatic_covectors():
-    from autograd import grad
-    import autograd.numpy as npa
-
+def test_multi_farfield_joint_gradient_matches_weighted_target_gradients():
     mp.verbosity(0)
-    callbacks = [
-        lambda f, dt: npa.real(f[0, 0, 2] * (0.7 + 0.3j)),
-        lambda f, dt: npa.sum(npa.abs(f[..., :3]) ** 2),
-    ]
-    objective, _ = _multi_farfield_problem(fom_fn=callbacks)
+    problem, weights = _multi_farfield_problem()
     x = np.random.default_rng(7107).uniform(0.25, 0.75, 27)
-    automatic = objective.fom_and_grad(x)
-    objective.adjoint_signal_fn = [
-        lambda f, dt, callback=callback: grad(callback, 0)(f, dt) / dt
-        for callback in callbacks
+    value, gradient = problem.fom_and_grad(x)
+    independent = [
+        tm.TDAObjective(
+            designs=problem.designs,
+            simulation=problem._simulation_spec,
+            target=target,
+            t_final=problem.t_final,
+            chunk_balancer=None,
+        ).fom_and_grad(x)
+        for target in problem.targets
     ]
-    manual = objective.fom_and_grad(x)
-    np.testing.assert_allclose(manual[0], automatic[0], rtol=1e-13)
-    np.testing.assert_allclose(manual[1], automatic[1], rtol=1e-12, atol=1e-14)
+    np.testing.assert_allclose(
+        value, sum(w * v for w, (v, _) in zip(weights, independent))
+    )
+    np.testing.assert_allclose(
+        gradient,
+        sum(w * g for w, (_, g) in zip(weights, independent)),
+        rtol=1e-11,
+        atol=1e-14,
+    )
 
 
 @pytest.mark.parametrize("kind", ["single", "multi"])
@@ -353,17 +401,9 @@ def test_independent_regions_in_3d_and_cylindrical_match_fd(kind, coordinate_sys
             mp.Vector3(shape[0], 1, shape[1]) if cylindrical else mp.Vector3(*shape)
         )
         grid = mp.MaterialGrid(grid_shape, low, high)
-        design = tm.DesignGrid(
-            grid,
-            center,
-            size,
-            shape,
-            background=low,
-            design_material=high,
-            coordinate_system=coordinate_system,
-        )
+        design = mp.Block(center=center, size=size, material=grid)
         designs.append(design)
-        geometry.append(mp.Block(center=center, size=size, material=grid))
+        geometry.append(design)
     resolution, courant = (10, 0.2) if cylindrical else (8, 0.15)
     component = mp.Er if cylindrical else mp.Ez
     source_position = (
@@ -382,7 +422,7 @@ def test_independent_regions_in_3d_and_cylindrical_match_fd(kind, coordinate_sys
             else [mp.PML(0.35)]
         ),
         geometry=geometry,
-        dimensions=mp.CYLINDRICAL if cylindrical else 3,
+        dimensions=mp.CYLINDRICAL if cylindrical else None,
         m=1 if cylindrical else 0,
         eps_averaging=False,
         sources=[
@@ -393,20 +433,18 @@ def test_independent_regions_in_3d_and_cylindrical_match_fd(kind, coordinate_sys
             )
         ],
     )
-    target = tm.PointTarget(target_position, component=component)
+    target = tm.FieldTarget(target_position, component=component)
     common = dict(
         designs=designs,
         simulation=spec,
         t_final=14,
         dt=courant / resolution,
-        sampling_interval=1,
         chunk_balancer=None,
     )
     objective = (
-        tm.MultiTDAObjective(
+        tm.BroadbandTDAObjective(
             targets=[target],
             wavelength_bands=[(0.9, 2)],
-            weights=[1],
             kernel_length=31,
             **common,
         )
@@ -422,26 +460,25 @@ def test_multi_farfield_checks_max_frequency_of_every_target():
         objective.fom(np.linspace(0.25, 0.75, 27))
 
 
-def test_multi_farfield_rejects_nonfinite_scalarization_coefficients():
+def test_multi_farfield_rejects_nonfinite_covectors():
     objective, _ = _multi_farfield_problem(
-        scalarization_fn=lambda values: (
-            float(np.sum(values)),
-            np.array([1.0, np.nan]),
-        ),
+        objective=lambda bands, dt: npa.sqrt(0.0 * npa.real(bands[1][0, 0, 2])),
     )
-    with pytest.raises(ValueError, match="finite"):
+    with (
+        np.errstate(invalid="ignore", divide="ignore"),
+        pytest.raises(ValueError, match="covectors must be finite"),
+    ):
         objective.fom_and_grad(np.linspace(0.25, 0.75, 27))
 
 
 def test_mirror_regions_keep_replicated_target_history_for_source_routing():
     point_objective, designs = _problem()
     spec = point_objective._simulation_spec
-    objective = tm.MultiTDAObjective(
+    objective = tm.BroadbandTDAObjective(
         designs=designs,
         simulation=spec,
-        targets=[tm.FieldRegionTarget((mp.Vector3(0.82, 0.23),), mp.Ez)],
+        targets=[tm.FieldTarget((mp.Vector3(0.82, 0.23),), mp.Ez)],
         wavelength_bands=[(1.1, 2)],
-        weights=[1],
         kernel_length=31,
         t_final=24,
         target_history_block_size=1,
@@ -470,7 +507,6 @@ def test_multi_farfield_public_time_step_and_sampling_metadata():
     assert objective.reconstruction_window == "hann"
     assert objective.reconstruction_half_width == 24
     assert objective.chunk_balancer is None
-    assert objective.reuse_simulation is False
     objective.dt = None
     objective.resolution = 20
     assert objective.time_step(sim) == pytest.approx(0.02)

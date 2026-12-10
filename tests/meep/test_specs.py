@@ -1,105 +1,51 @@
+from dataclasses import replace
+
 import numpy as np
 import meep as mp
 import pytest
 
+from tama_m.design_collection import _as_design_grid
+
 import tama_m as tm
 
 
-def test_design_grid_bundles_material_grid_coordinates_and_updates():
-    air = mp.Medium(epsilon=1.0)
-    dielectric = mp.Medium(epsilon=4.0)
-    material_grid = mp.MaterialGrid(mp.Vector3(2, 3), air, dielectric)
+@pytest.mark.parametrize(
+    "grid_size, size, coordinate_system, shape",
+    [
+        ((2, 3, 0), (2, 3, 0), "cartesian", (2, 3)),
+        ((2, 3, 4), (2, 3, 4), "cartesian", (2, 3, 4)),
+        ((2, 1, 3), (2, 0, 3), "cylindrical", (2, 3)),
+    ],
+)
+def test_design_grid_infers_material_grid_shape(
+    grid_size, size, coordinate_system, shape
+):
+    material = mp.MaterialGrid(mp.Vector3(*grid_size), mp.Medium(index=2), mp.air)
+    block = mp.Block(center=mp.Vector3(1), size=mp.Vector3(*size), material=material)
+    dimensions = mp.CYLINDRICAL if coordinate_system == "cylindrical" else len(shape)
+    spec = tm.SimulationSpec(cell_size=block.size, dimensions=dimensions)
+    design = _as_design_grid(block, spec)
+    assert design.shape == shape
+    assert design.material_grid is material
 
-    design = tm.DesignGrid(
-        material_grid=material_grid,
-        center=mp.Vector3(0.5, -0.5),
-        size=mp.Vector3(2.0, 3.0),
-        shape=(2, 3),
-        background=air,
-        design_material=dielectric,
+
+def test_meep_block_with_single_z_weight_uses_simulation_dimensions():
+    grid = mp.MaterialGrid(mp.Vector3(2, 3, 1), mp.air, mp.Medium(index=2))
+    block = mp.Block(size=mp.Vector3(2, 3, 0.5), material=grid)
+    for dims, shape in ((2, (2, 3)), (3, (2, 3, 1))):
+        spec = tm.SimulationSpec(cell_size=mp.Vector3(3, 4, 1), dimensions=dims)
+        assert _as_design_grid(block, spec).shape == shape
+
+
+@pytest.mark.parametrize("n_y, center_r", [(3, 1), (1, 0.25)])
+def test_invalid_cylindrical_design_blocks(n_y, center_r):
+    grid = mp.MaterialGrid(mp.Vector3(2, n_y, 3), mp.air, mp.Medium(index=2))
+    block = mp.Block(
+        center=mp.Vector3(center_r), size=mp.Vector3(1, 0, 1.5), material=grid
     )
-
-    design.update_weights(np.linspace(0.0, 1.0, 6))
-
-    assert len(design.coords_x) == 2
-    assert len(design.coords_y) == 3
-    assert design.cell_area == 1.0
-    assert design.material_factor == 3.0
-
-
-def test_cylindrical_design_grid_maps_rz_shape_to_material_grid():
-    air = mp.Medium(epsilon=1.0)
-    dielectric = mp.Medium(epsilon=4.0)
-    material_grid = mp.MaterialGrid(mp.Vector3(2, 1, 3), air, dielectric)
-    design = tm.DesignGrid(
-        material_grid=material_grid,
-        center=mp.Vector3(1.5, 0.0, -0.5),
-        size=mp.Vector3(2.0, 0.0, 3.0),
-        shape=(2, 3),
-        background=air,
-        design_material=dielectric,
-        coordinate_system="cylindrical",
-    )
-    weights = np.linspace(0.0, 1.0, 6)
-
-    design.update_weights(weights)
-
-    assert design.is_cylindrical
-    assert design.dimensions == 2
-    assert design.spacing == (1.0, 1.0)
-    assert design.coords_r == [1.0, 2.0]
-    assert design.coords_x == design.coords_r
-    assert design.coords_y is None
-    assert design.coords_z == [-1.5, -0.5, 0.5]
-    assert design.cell_area == 1.0
-    assert design.cell_volume is None
-    np.testing.assert_allclose(
-        np.asarray(material_grid.weights).reshape(2, 1, 3),
-        weights.reshape(2, 1, 3),
-    )
-
-
-def test_cylindrical_design_grid_requires_degenerate_y_material_grid():
-    air = mp.Medium(epsilon=1.0)
-    dielectric = mp.Medium(epsilon=4.0)
-
-    with np.testing.assert_raises_regex(
-        ValueError,
-        "cylindrical DesignGrid shape must match",
-    ):
-        tm.DesignGrid(
-            material_grid=mp.MaterialGrid(
-                mp.Vector3(2, 3, 1),
-                air,
-                dielectric,
-            ),
-            center=mp.Vector3(1.0, 0.0, 0.0),
-            size=mp.Vector3(2.0, 0.0, 3.0),
-            shape=(2, 3),
-            background=air,
-            design_material=dielectric,
-            coordinate_system="cylindrical",
-        )
-
-
-def test_cylindrical_design_grid_rejects_negative_radius():
-    air = mp.Medium(epsilon=1.0)
-    dielectric = mp.Medium(epsilon=4.0)
-
-    with np.testing.assert_raises_regex(ValueError, "must not extend below r=0"):
-        tm.DesignGrid(
-            material_grid=mp.MaterialGrid(
-                mp.Vector3(2, 1, 3),
-                air,
-                dielectric,
-            ),
-            center=mp.Vector3(0.25, 0.0, 0.0),
-            size=mp.Vector3(1.0, 0.0, 1.5),
-            shape=(2, 3),
-            background=air,
-            design_material=dielectric,
-            coordinate_system="cylindrical",
-        )
+    sim = tm.SimulationSpec(cell_size=mp.Vector3(2, 0, 3), dimensions=mp.CYLINDRICAL)
+    with pytest.raises(ValueError):
+        _as_design_grid(block, sim)
 
 
 def test_simulation_spec_uses_default_or_override_sources():
@@ -119,10 +65,7 @@ def test_simulation_spec_uses_default_or_override_sources():
     ]
     spec = tm.SimulationSpec(
         cell_size=mp.Vector3(1.0, 1.0),
-        boundary_layers=[],
-        geometry=[],
         sources=lambda: default_sources,
-        resolution=10,
     )
 
     default_sim = spec.make()
@@ -161,7 +104,6 @@ def test_simulation_spec_forwards_default_and_custom_courant():
     default_spec = tm.SimulationSpec(cell_size=mp.Vector3(1.0, 1.0))
     custom_spec = tm.SimulationSpec(
         cell_size=mp.Vector3(1.0, 1.0),
-        resolution=10,
         courant=0.3,
     )
 
@@ -242,8 +184,6 @@ def test_simulation_spec_rejects_invalid_dimensions(dimensions):
 def test_cylindrical_simulation_spec_uses_stored_or_overridden_integer_m():
     spec = tm.SimulationSpec(
         cell_size=mp.Vector3(2.0, 0.0, 3.0),
-        sources=[],
-        resolution=10,
         dimensions=mp.CYLINDRICAL,
         m=1,
     )
@@ -271,26 +211,16 @@ def test_simulation_spec_rejects_noninteger_or_cartesian_nonzero_m():
 def test_tda_objective_accepts_bundled_design_simulation_and_target():
     air = mp.Medium(epsilon=1.0)
     dielectric = mp.Medium(epsilon=4.0)
-    design = tm.DesignGrid(
-        material_grid=mp.MaterialGrid(mp.Vector3(2, 2), air, dielectric),
-        center=mp.Vector3(),
+    design = mp.Block(
         size=mp.Vector3(2.0, 2.0),
-        shape=(2, 2),
-        background=air,
-        design_material=dielectric,
+        material=mp.MaterialGrid(mp.Vector3(2, 2), air, dielectric),
     )
     simulation = tm.SimulationSpec(
         cell_size=mp.Vector3(1.0, 1.0),
-        boundary_layers=[],
-        geometry=[],
-        sources=[],
-        resolution=10,
     )
-    target = tm.PointTarget(
-        position=mp.Vector3(0.0, 0.25),
+    target = tm.FieldTarget(
+        positions=mp.Vector3(0.0, 0.25),
         component=mp.Ez,
-        adjoint_source_size=mp.Vector3(),
-        adjoint_source_amplitude=2.0,
     )
 
     obj = tm.TDAObjective(
@@ -302,11 +232,10 @@ def test_tda_objective_accepts_bundled_design_simulation_and_target():
     )
 
     assert obj.design is design
-    assert obj.update_design == design.update_weights
-    assert obj.objective.monitor_position == target.position
-    assert obj.objective.component == mp.Ez
-    assert obj.design.material_factor == design.material_factor
-    assert obj.objective.adjoint_source_amplitude == 2.0
+    obj.update_design([0.4] * design.material.num_params)
+    np.testing.assert_array_equal(design.material.weights, 0.4)
+    assert obj._target_monitor.monitor_position == target.positions
+    assert obj._target_monitor.component == mp.Ez
 
 
 @pytest.mark.parametrize(
@@ -318,43 +247,113 @@ def test_tda_objective_accepts_bundled_design_simulation_and_target():
     ),
 )
 def test_point_target_rejects_invalid_position(position):
-    with pytest.raises((TypeError, ValueError), match="position must"):
-        tm.PointTarget(position, mp.Ez)
+    with pytest.raises((TypeError, ValueError), match="position.*must"):
+        tm.FieldTarget(position, mp.Ez)
 
 
-@pytest.mark.parametrize(
-    "source_size",
-    (
-        mp.Vector3(-0.1, 0.0, 0.0),
-        mp.Vector3(np.nan, 0.0, 0.0),
-        mp.Vector3(1.0j, 0.0, 0.0),
-    ),
-)
-def test_point_target_rejects_invalid_adjoint_source_size(source_size):
-    with pytest.raises((TypeError, ValueError), match="adjoint_source_size must"):
-        tm.PointTarget(
-            mp.Vector3(),
-            mp.Ez,
-            adjoint_source_size=source_size,
+@pytest.mark.parametrize("components", [(mp.Hy, mp.Hx), (mp.Hy, mp.Ex)])
+def test_field_targets_preserve_requested_component_order(components):
+    point = tm.FieldTarget(positions=mp.Vector3(), component=components)
+    region = tm.FieldTarget([mp.Vector3()], component=components)
+    assert point.component == region.component == components
+
+
+def test_field_target_preserves_point_and_region_shapes():
+    center = mp.Vector3(0.3, 0.2)
+    size = mp.Vector3(0, 0.25)
+    for geometry in (center, mp.Volume(center=center)):
+        point = tm.FieldTarget(geometry, mp.Ez)
+        assert point.is_point
+        assert point.positions == center
+        with pytest.raises(ValueError, match="regional"):
+            tm.FieldTarget(geometry, mp.Ez, sample_shape=(1,))
+
+    line = mp.Volume(center=center, size=size)
+    for geometry in (
+        (center,),
+        line,
+        mp.Volume(center=center, size=mp.Vector3(z=1e-14)),
+    ):
+        assert not tm.FieldTarget(geometry, mp.Ez).is_point
+    assert tm.FieldTarget([center], mp.Ez).sample_shape == (1,)
+
+
+def test_point_field_target_allows_dataclass_replace():
+    old = tm.FieldTarget(mp.Vector3(), mp.Ez)
+    new = replace(old, positions=mp.Vector3(x=0.25))
+    assert new.positions == mp.Vector3(x=0.25)
+    assert new.component == mp.Ez
+
+
+def test_surface_component_selection_respects_normal():
+    positions, normal = (mp.Vector3(),), mp.Vector3(z=1)
+    valid = tm.FluxTarget(positions, normal, component=(mp.Hy, mp.Ex))
+    assert valid._component_pairs() == ((mp.Ex, mp.Hy, 1.0),)
+    assert (
+        tm.FluxTarget(positions, normal, component=mp.Hy)._component_pairs()
+        == valid._component_pairs()
+    )
+    with pytest.raises(ValueError, match="tangential"):
+        tm.FluxTarget(positions, normal, component=(mp.Ex, mp.Ey))._component_pairs()
+    with pytest.raises(ValueError, match="tangential"):
+        tm.FluxTarget(positions, normal, component=mp.Ez)._component_pairs()
+    with pytest.raises(ValueError, match="tangential"):
+        tm.EigenmodeCoefficientTarget(
+            positions,
+            normal,
+            component=(mp.Ez,),
+            reference_mode_fields={
+                mp.Ex: [1.0],
+                mp.Hy: [1.0],
+                mp.Ey: [0.0],
+                mp.Hx: [0.0],
+            },
+        )._field_components()
+
+
+@pytest.mark.parametrize("kind", ("point", "region", "flux", "mode", "far"))
+def test_target_component_input_and_order(kind):
+    pos = mp.Vector3(0.5)
+    size = mp.Vector3(0, 0.5)
+    if kind in ("point", "region"):
+        target = tm.FieldTarget(pos if kind == "point" else [pos], mp.Ez)
+    elif kind == "flux":
+        target = tm.FluxTarget(mp.FluxRegion(center=pos, size=size))
+    elif kind == "mode":
+        target = tm.EigenmodeCoefficientTarget(
+            mp.ModeRegion(center=pos, size=size), frequency=0.7
+        )
+    else:
+        target = tm.Near2FarTarget(
+            mp.Near2FarRegion(center=pos, size=size), (0.7,), mp.Vector3(3)
         )
 
+    if kind in ("point", "region"):
+        with pytest.raises((ValueError, TypeError), match="component"):
+            replace(target, component=None)
+    else:
+        assert target.component is None
+    for value, expected in [
+        (mp.Ez, mp.Ez),
+        ((mp.Ez,), mp.Ez),
+        ((mp.Hy, mp.Ez), (mp.Hy, mp.Ez)),
+    ]:
+        assert replace(target, component=value).component == expected
+    for invalid in (True, -999, [], (mp.Ez, mp.Ez), (mp.Ez, True), {mp.Ez, mp.Hy}):
+        with pytest.raises((TypeError, ValueError), match="component"):
+            replace(target, component=invalid)
+    with pytest.raises(TypeError, match="components"):
+        replace(target, components=(mp.Ez,))
 
-@pytest.mark.parametrize("amplitude", (np.nan, np.inf, 1.0j * np.inf, "bad"))
-def test_targets_reject_invalid_adjoint_source_amplitude(amplitude):
-    for target_factory in (
-        lambda: tm.PointTarget(
-            mp.Vector3(),
-            mp.Ez,
-            adjoint_source_amplitude=amplitude,
-        ),
-        lambda: tm.FieldRegionTarget(
-            (mp.Vector3(),),
-            mp.Ez,
-            adjoint_source_amplitude=amplitude,
-        ),
-    ):
-        with pytest.raises((TypeError, ValueError), match="amplitude must"):
-            target_factory()
+
+@pytest.mark.parametrize("positions", (mp.Vector3(), (mp.Vector3(),)))
+@pytest.mark.parametrize(
+    "keyword, value",
+    [("adjoint_source_size", mp.Vector3(0.1)), ("adjoint_source_amplitude", 1.0)],
+)
+def test_field_target_rejects_adjoint_source_options(positions, keyword, value):
+    with pytest.raises(TypeError, match=keyword):
+        tm.FieldTarget(positions, mp.Ez, **{keyword: value})
 
 
 def test_field_region_target_normalizes_shape_and_spatial_weights():
@@ -365,66 +364,48 @@ def test_field_region_target_normalizes_shape_and_spatial_weights():
         mp.Vector3(0.4, 0.1),
     ]
 
-    target = tm.FieldRegionTarget(
+    target = tm.FieldTarget(
         positions=positions,
         component=mp.Ez,
         sample_shape=(2, 2),
-        spatial_weights=[1.0, 2.0, 3.0, 4.0],
-        adjoint_source_amplitude=2j,
     )
 
     assert target.positions == tuple(positions)
     assert target.sample_shape == (2, 2)
-    assert target.spatial_weights == (1.0, 2.0, 3.0, 4.0)
-    assert target.adjoint_source_amplitude == 2j
+    assert target.spatial_weights == (1.0,) * len(positions)
 
 
 def test_field_region_target_validates_positions_shape_and_weights():
     with np.testing.assert_raises_regex(ValueError, "must not be empty"):
-        tm.FieldRegionTarget([], mp.Ez)
+        tm.FieldTarget([], mp.Ez)
 
     positions = [mp.Vector3(), mp.Vector3(0.1)]
     with np.testing.assert_raises_regex(ValueError, "sample_shape must match"):
-        tm.FieldRegionTarget(positions, mp.Ez, sample_shape=(3,))
+        tm.FieldTarget(positions, mp.Ez, sample_shape=(3,))
 
-    with np.testing.assert_raises_regex(
-        ValueError,
-        "spatial_weights must match",
-    ):
-        tm.FieldRegionTarget(
-            positions,
-            mp.Ez,
-            spatial_weights=[1.0],
-        )
-
-    with np.testing.assert_raises_regex(
-        ValueError,
-        "finite, nonnegative",
-    ):
-        tm.FieldRegionTarget(
-            positions,
-            mp.Ez,
-            spatial_weights=[1.0, -1.0],
-        )
-
-    with np.testing.assert_raises_regex(
-        TypeError,
-        "spatial_weights must be real",
-    ):
-        tm.FieldRegionTarget(
-            positions,
-            mp.Ez,
-            spatial_weights=np.asarray([1.0, 2.0j]),
-        )
+    for geometry in (positions[0], positions, mp.Volume(size=mp.Vector3(0, 1))):
+        with pytest.raises(TypeError, match="spatial_weights"):
+            tm.FieldTarget(geometry, mp.Ez, spatial_weights=[1.0])
 
     with np.testing.assert_raises_regex(
         ValueError,
         "positions must have finite coordinates",
     ):
-        tm.FieldRegionTarget(
+        tm.FieldTarget(
             [mp.Vector3(float("nan"), 0.0, 0.0)],
             mp.Ez,
         )
+
+
+def test_flux_region_uses_seven_intervals_for_seven_grid_cells():
+    simulation = tm.SimulationSpec(cell_size=mp.Vector3(1, 1), resolution=100)
+    region = mp.FluxRegion(center=mp.Vector3(), size=mp.Vector3(0, 0.07))
+    with pytest.raises(ValueError, match="quadrature"):
+        tm.FluxTarget(region, spatial_weights=[1.0])
+    target = tm.FluxTarget(region)
+    surface = target._resolve_region(simulation)
+    assert len(surface.positions) == 8
+    assert sum(surface.spatial_weights) == pytest.approx(0.07)
 
 
 def test_flux_target_normalizes_positions_normal_and_spatial_weights():
@@ -604,7 +585,6 @@ def test_eigenmode_coefficient_target_validates_fixed_reference_fields():
 
 def test_eigenmode_coefficient_target_validates_surface_geometry():
     mode_region = mp.Volume(
-        center=mp.Vector3(),
         size=mp.Vector3(0.0, 1.0),
     )
 
@@ -637,7 +617,7 @@ def test_eigenmode_coefficient_target_validates_surface_geometry():
 
     with np.testing.assert_raises_regex(
         ValueError,
-        "must be normal to normal",
+        "zero size along normal",
     ):
         tm.EigenmodeCoefficientTarget(
             [mp.Vector3()],
@@ -738,10 +718,6 @@ def test_eigenmode_coefficient_target_validates_mode_and_solver_settings():
 
 
 if __name__ == "__main__":
-    test_design_grid_bundles_material_grid_coordinates_and_updates()
-    test_cylindrical_design_grid_maps_rz_shape_to_material_grid()
-    test_cylindrical_design_grid_requires_degenerate_y_material_grid()
-    test_cylindrical_design_grid_rejects_negative_radius()
     test_simulation_spec_uses_default_or_override_sources()
     test_cylindrical_simulation_spec_uses_stored_or_overridden_integer_m()
     test_simulation_spec_rejects_noninteger_or_cartesian_nonzero_m()

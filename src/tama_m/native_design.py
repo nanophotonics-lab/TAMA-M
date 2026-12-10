@@ -1,5 +1,6 @@
 import mmap
 import os
+import tempfile
 import time
 from typing import Callable, Dict, Optional, Sequence
 
@@ -15,13 +16,22 @@ from .sampling_grid import (
     _prepare_native_material,
 )
 from .nyquist import (
-    _limited_reconstruction_blas_threads,
     _validate_reconstruction_settings,
     _windowed_sinc_stencils,
 )
 
 
-def _discard_memmap_resident_pages(history, path: Optional[str]) -> bool:
+def _make_history_memmap(shape, dtype):
+    # The OS owns the backing file even when MPI aborts before Python cleanup.
+    file = tempfile.TemporaryFile()
+    try:
+        return np.memmap(file, mode="w+", dtype=dtype, shape=shape), file
+    except BaseException:
+        file.close()
+        raise
+
+
+def _discard_memmap_resident_pages(history, file) -> bool:
     """Best-effort release of clean file-backed history pages.
 
     The history bytes remain on disk and are faulted back in on the next read.
@@ -39,14 +49,10 @@ def _discard_memmap_resident_pages(history, path: Optional[str]) -> bool:
 
     posix_fadvise = getattr(os, "posix_fadvise", None)
     file_advice = getattr(os, "POSIX_FADV_DONTNEED", None)
-    if path is None or posix_fadvise is None or file_advice is None:
+    if posix_fadvise is None or file_advice is None:
         return False
     try:
-        descriptor = os.open(path, os.O_RDONLY)
-        try:
-            posix_fadvise(descriptor, 0, 0, file_advice)
-        finally:
-            os.close(descriptor)
+        posix_fadvise(file.fileno(), 0, 0, file_advice)
     except OSError:
         return False
     return True
@@ -74,7 +80,12 @@ class _NativeDesignHistorySet:
         sim: mp.Simulation,
         row_capacity: int,
     ) -> None:
-        """Create all forward plans and fixed-capacity history arrays."""
+        """Create forward sampling plans and allocate history arrays.
+
+        Args:
+            sim: Forward Meep simulation that owns the sampled fields.
+            row_capacity: Number of time samples to allocate per component.
+        """
         for component in self.components:
             if component not in self.forward_fields:
                 region, field_component, _ = _region_component(self.design, component)
@@ -85,12 +96,14 @@ class _NativeDesignHistorySet:
                 )
             if component not in self.states:
                 native_field = self.forward_fields[component]
-                history, path = self.make_history_memmap(
-                    (row_capacity, max(native_field.local_size, 1))
+                history, file = _native_design_call(
+                    "design history allocation",
+                    self.make_history_memmap,
+                    (row_capacity, max(native_field.local_size, 1)),
                 )
                 self.states[component] = {
                     "array": history,
-                    "path": path,
+                    "file": file,
                     "width": native_field.local_size,
                     "signature": native_field.signature.copy(),
                 }
@@ -101,6 +114,13 @@ class _NativeDesignHistorySet:
         row_index: int,
         row_capacity: int,
     ) -> None:
+        """Store the current forward fields in one history row.
+
+        Args:
+            sim: Forward Meep simulation that owns the sampled fields.
+            row_index: Zero-based destination row.
+            row_capacity: Number of time samples to allocate on first use.
+        """
         self.prepare_forward(sim, row_capacity)
         for component in self.components:
             state = self.states[component]
@@ -126,16 +146,26 @@ class _NativeDesignHistorySet:
         )
 
     def finish_forward(self, row_count: int) -> Dict[int, np.ndarray]:
+        """Return the recorded rows for each design component.
+
+        Args:
+            row_count: Number of time samples written, including the initial row.
+        """
         if set(self.states) != set(self.components):
             raise RuntimeError("forward native Yee field history was not recorded")
         histories = {}
         for component in self.components:
             state = self.states[component]
             histories[component] = state["array"][:row_count, : state["width"]]
-            _discard_memmap_resident_pages(state["array"], state["path"])
+            _discard_memmap_resident_pages(state["array"], state["file"])
         return histories
 
     def width(self, component: int) -> int:
+        """Return the number of local samples per time row.
+
+        Args:
+            component: Key of a prepared design component.
+        """
         return int(self.states[component]["width"])
 
     @property
@@ -146,13 +176,23 @@ class _NativeDesignHistorySet:
         }
 
     def release_forward(self, *, keep_material_plans=False) -> None:
+        """Release native forward sampling plans.
+
+        Args:
+            keep_material_plans: Retain plans with a material Jacobian for
+                reuse when the adjoint run restarts the same Meep fields.
+        """
         for component, native_field in tuple(self.forward_fields.items()):
             if not (keep_material_plans and native_field.material_jacobian):
                 native_field.release()
                 del self.forward_fields[component]
 
     def take_material_plans(self, sim) -> Dict[int, NativeDesignField]:
-        """Transfer retained plans only to the same evaluation's restarted fields."""
+        """Transfer the retained material plans to the adjoint run.
+
+        Args:
+            sim: Restarted Meep simulation with the original fields object.
+        """
 
         def checked_plans():
             for component, field in self.forward_fields.items():
@@ -173,14 +213,8 @@ class _NativeDesignHistorySet:
 
     def cleanup_memmaps(self) -> None:
         for state in self.states.values():
-            history = state.get("array")
-            if history is not None:
-                history.flush()
-                state["array"] = None
-            path = state.get("path")
-            if path is not None and os.path.exists(path):
-                os.unlink(path)
-                state["path"] = None
+            state["array"] = None
+            state["file"].close()
 
 
 def _forward_derivative_into(
@@ -229,6 +263,14 @@ class _NativeDesignAccumulator:
         component: int,
         forward_derivative: np.ndarray,
     ) -> None:
+        """Add one component's contribution to the local design gradient.
+
+        Args:
+            sim: Meep simulation at the current adjoint time step.
+            component: Design component key from the forward sampling plan.
+            forward_derivative: Forward field time derivative at the matching
+                forward step, in the plan's rank-local sample order.
+        """
         if component not in self.fields:
             region, field_component, _ = _region_component(self.design, component)
             self.fields[component] = NativeDesignField(
@@ -282,7 +324,23 @@ class _NativeDesignAccumulator:
         sample_count: int,
         dt: float,
     ) -> float:
-        """Run native adjoint accumulation and stepping for one time segment."""
+        """Accumulate the design gradient over one native adjoint segment.
+
+        Args:
+            sim: Meep simulation at the start of this adjoint segment.
+            field_histories: Forward samples by design component. Rows index
+                stored times and columns index rank-local samples.
+            reconstruction_weights: Interpolation matrix indexed by fine-grid
+                phase and coarse-grid stencil offset.
+            reconstruction_first_offset: Coarse-grid offset of the first
+                interpolation coefficient relative to the current coarse row.
+            sampling_interval: Number of Meep steps between stored forward rows.
+            fine_step_count: Total number of steps in the forward trajectory.
+            start_fine_index: Forward step index for the first adjoint sample.
+                Successive samples use decreasing indices.
+            sample_count: Number of adjoint samples in this segment.
+            dt: Meep time step used for the forward field time derivative.
+        """
         setup_start = time.perf_counter()
         local_use_real = True
         ordered_histories = []
@@ -538,8 +596,7 @@ def _run_native_adjoint_loop(
         )
         state["samples"] += sample_count
 
-    with _limited_reconstruction_blas_threads():
-        sim.run(native_segment, until=actual_time)
+    sim.run(native_segment, until=actual_time)
     if state["samples"] != fine_step_count + 1:
         raise RuntimeError(
             "native adjoint callback count does not match the forward time grid"

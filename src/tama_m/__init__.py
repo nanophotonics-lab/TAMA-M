@@ -2,33 +2,35 @@
 
 from importlib import import_module as _import_module
 
-__version__ = "0.7.0a1"
+__version__ = "0.7.0a2"
 
 _EXPORTS = {
-    "regularize_source_size_and_amplitude": "chunking",
     "AdaptiveAdjointChunkBalancer": "adaptive_chunking",
     "AdaptiveChunkBalanceReport": "adaptive_chunking",
     "AdaptiveSourceBoundaryDecision": "adaptive_chunking",
     "centered_grid_coords": "coords",
     "periodic_conic_filter": "fabrication",
     "periodic_conic_filter_vjp": "fabrication",
-    "tanh_projection": "fabrication",
-    "tanh_projection_vjp": "fabrication",
     "FastFieldGrid": "sampling_grid",
     "FastGradientGrid": "sampling_grid",
-    "native_sampler_available": "sampling_grid",
-    "DesignGrid": "specs",
     "EigenmodeCoefficientTarget": "specs",
-    "FieldRegionTarget": "specs",
+    "FieldTarget": "specs",
     "FluxTarget": "specs",
     "Near2FarTarget": "specs",
-    "PointTarget": "specs",
     "SimulationSpec": "specs",
     "TDAObjective": "tda_objective",
-    "MultiTDAObjective": "multi_tda_objective",
-    "auto_pixel_chunk": "multi_tda_objective",
+    "BroadbandTDAObjective": "broadband_tda_objective",
     "nyquist_sampling_interval": "nyquist",
 }
+
+
+def native_sampler_available() -> bool:
+    """Return whether this process can load Meep and a compatible native sampler."""
+    try:
+        from .sampling_grid import _native_sampler_compatible
+    except (ImportError, OSError):
+        return False
+    return _native_sampler_compatible
 
 
 def __getattr__(name):
@@ -54,27 +56,21 @@ def __dir__():
 
 __all__ = [
     "__version__",
-    "regularize_source_size_and_amplitude",
     "AdaptiveAdjointChunkBalancer",
     "AdaptiveChunkBalanceReport",
     "AdaptiveSourceBoundaryDecision",
     "centered_grid_coords",
     "periodic_conic_filter",
     "periodic_conic_filter_vjp",
-    "tanh_projection",
-    "tanh_projection_vjp",
     "FastFieldGrid",
     "FastGradientGrid",
-    "DesignGrid",
     "EigenmodeCoefficientTarget",
-    "FieldRegionTarget",
+    "FieldTarget",
     "FluxTarget",
     "Near2FarTarget",
-    "PointTarget",
     "SimulationSpec",
     "TDAObjective",
-    "MultiTDAObjective",
-    "auto_pixel_chunk",
+    "BroadbandTDAObjective",
     "native_sampler_available",
     "nyquist_sampling_interval",
 ]

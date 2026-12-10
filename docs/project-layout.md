@@ -2,24 +2,21 @@
 
 ```text
 TAMA-M/
-├── pyproject.toml                 # pure Python tama-m distribution
-├── native/meep/
-│   ├── pyproject.toml             # tama-m-native distribution
-│   ├── CMakeLists.txt
-│   ├── native_sampler.cpp         # C++ sampler
-│   └── src/tama_m_native/
+├── environment.yml                 # Meep and MPI environment
+├── pyproject.toml                  # tama-m Python package
 ├── src/tama_m/
-│   ├── __init__.py                # lazy public API exports
-│   ├── nyquist.py                 # reconstruction coefficients
-│   ├── specs.py                   # scene and design specifications
-│   ├── tda_objective.py           # single-target objective
-│   ├── multi_tda_objective.py     # multiple-target objective
-│   └── ...                       # sampling, sources, gradients, and MPI support
-├── tests/common/
-├── tests/meep/
-├── examples/                     # Meep examples
+│   ├── specs.py                    # simulation and observation targets
+│   ├── tda_objective.py            # single-target objective
+│   └── broadband_tda_objective.py  # objectives over multiple bands and targets
+├── native/                         # tama-m-native C++ package
+│   ├── pyproject.toml
+│   ├── CMakeLists.txt
+│   ├── native_sampler.cpp
+│   └── src/tama_m_native/
+├── examples/
+│   ├── broadband_point.py
+│   └── broadband_point_reference.json
+├── tests/common/                   # packaging and import checks
+├── tests/meep/                     # numerical and MPI tests
 └── docs/
 ```
-
-Meep is installed separately. The Python package and native sampler use its
-Python and C++ APIs. Numerical implementations reside directly in `src/tama_m`.

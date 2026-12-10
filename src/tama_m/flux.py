@@ -41,7 +41,12 @@ def flux_component_pairs(
     *,
     cylindrical: bool = False,
 ) -> Tuple[Tuple[int, int, float], ...]:
-    """Return the E/H component pairs in `n dot (conj(E) cross H)`."""
+    """Return the signed E/H component pairs in `n dot (conj(E) cross H)`.
+
+    Args:
+        normal: Signed coordinate-axis unit vector defining positive flux.
+        cylindrical: Use cylindrical components with a radial or axial normal.
+    """
     axis, orientation = _normalize_axis_normal(normal)
     if cylindrical:
         if axis not in _CYLINDRICAL_AXIS_COMPONENT_PAIRS:
@@ -93,7 +98,7 @@ def _validate_cylindrical_surface(
             raise ValueError("axial cylindrical surfaces require constant z")
         if np.any((np.abs(coordinates[:, 0]) <= tolerance) & (weights != 0.0)):
             raise ValueError(
-                "axial cylindrical surface quadrature requires zero weight " "at r=0"
+                "axial cylindrical surface quadrature requires zero weight at r=0"
             )
 
 
@@ -187,6 +192,15 @@ def power_history(
     evaluated at samples `0 .. N-2`. Magnetic
     histories are centered onto those samples as
     `0.5 * (H[:-1] + H[1:])`.
+
+    Args:
+        histories: Complete tangential E/H pairs, keyed by Meep component.
+            Use matching arrays of shape (N, points), or (N,) for one point,
+            with at least two time samples.
+        normal: Signed coordinate-axis unit vector defining positive flux.
+        spatial_weights: Nonnegative quadrature weights in point order.
+            Use None for unit weights.
+        cylindrical: Use cylindrical components with a radial or axial normal.
     """
     active_pairs, matrices, weights, _ = _normalized_histories(
         histories,
@@ -218,6 +232,16 @@ def power_history_pullback(
 
     Returned arrays use TAMA's bilinear complex-covector convention:
     `dJ = Re(sum(component_covector * d_component))`.
+
+    Args:
+        histories: Original E/H pairs, keyed by component, of shape
+            (N, points), or (N,) for one point. Use at least two time samples.
+        normal: Signed coordinate-axis unit vector used in power_history.
+        spatial_weights: Quadrature weights used in power_history, or None
+            for unit weights.
+        power_covector: Real derivative weights of shape (N - 1,), one for
+            each power sample.
+        cylindrical: Use cylindrical components with a radial or axial normal.
     """
     active_pairs, matrices, weights, was_one_dimensional = _normalized_histories(
         histories,

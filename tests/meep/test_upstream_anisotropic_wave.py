@@ -8,14 +8,14 @@ SPDX-License-Identifier: GPL-2.0-or-later
 Keep the static tensor from the analytic-reference comment, wavevector,
 resolution, and 1e-4 frequency tolerance.
 Remove the Lorentz susceptibility and compute NEW nondispersive eigenfrequencies.
-This exercises forward material setup only; TAMA's Bloch adjoint is unsupported.
+This exercises forward material setup only. TAMA's Bloch adjoint is unsupported.
 """
 
 import meep as mp
 import numpy as np
 import pytest
 
-import tama_m as tm
+from tama_m.design_collection import _as_design_grid
 from tama_m.sampling_grid import _prepare_native_material
 
 
@@ -46,18 +46,10 @@ def test_anisotropic_bloch_frequencies_match_maxwell_eigenproblem(material):
         do_averaging=material == "grid_on",
         beta=16,
     )
-    design = tm.DesignGrid(
-        material_grid=grid,
-        center=mp.Vector3(),
-        size=mp.Vector3(1, 1, 1),
-        shape=(2, 2, 2),
-        background=medium,
-        design_material=medium,
-    )
+    design = mp.Block(size=mp.Vector3(1, 1, 1), material=grid)
     sim = mp.Simulation(
         # A nonzero one-cell z extent prevents Python's automatic 2D reduction.
         cell_size=mp.Vector3(0, 0, 1 / 200),
-        dimensions=3,
         resolution=200,
         geometry=(
             [mp.Block(size=design.size, material=grid)] if material != "medium" else []
@@ -70,7 +62,7 @@ def test_anisotropic_bloch_frequencies_match_maxwell_eigenproblem(material):
     )
     try:
         if material != "medium":
-            _prepare_native_material(sim, design)
+            _prepare_native_material(sim, _as_design_grid(design, sim))
         if material == "grid_on":
             assert sim._tama_tensor_structure is sim.structure
         mode = mp.Harminv(mp.Ez, mp.Vector3(), 0.5, 1.0)

@@ -26,7 +26,7 @@ memory. Run them serially before considering parallel execution.
 
 ## Source and coverage
 
-The source is Meep v1.34.0, commit
+The tests run with Meep 1.35.0. The upstream fixtures come from Meep commit
 `3e7b7fee0da4a9b91b07acd9f71d35d674396563`:
 
 - [test_adjoint_solver.py](https://github.com/NanoComp/meep/blob/3e7b7fee0da4a9b91b07acd9f71d35d674396563/python/tests/test_adjoint_solver.py):
@@ -40,8 +40,8 @@ The source is Meep v1.34.0, commit
   differences. This ports the physical gradient checks, not the JAX wrapper API.
 - `test_adjoint_solver.py::test_periodic_design`: four cases check the fully
   periodic conic filter and projection with solid/void constraints and x/y
-  shifts. Meep supplies the constraint functions; TAMA supplies the filter,
-  projection, and vector-Jacobian products.
+  shifts. Meep supplies the constraint functions and projection. TAMA supplies
+  the periodic filter and its vector-Jacobian product.
 
 ## TAMA adaptations
 
@@ -50,8 +50,8 @@ adaptive DFT decay. Fourier objectives use TAMA time histories. Modal targets
 use explicit trapezoidal quadrature and a reference mode at each frequency.
 These target the same physical observables, but are not bitwise copies of Meep's
 DFT monitors. The module docstrings record quadrature and normalization details.
-The single-frequency two-objective checks combine separate TDA evaluations;
-the multi-frequency checks exercise `MultiTDAObjective`.
+The single-frequency two-objective checks combine separate TDA evaluations.
+The multi-frequency checks exercise `BroadbandTDAObjective`.
 
 The filter/projection backpropagation check uses the second-order forward
 difference `[4(F(p+dp)-F(p))-(F(p+2dp)-F(p))]/2`. The perturbation `dp`, mapping,
@@ -66,7 +66,7 @@ settings, and SHA256, and verifies the fixture before use. Upstream did not
 pin the JAX version or PRNG partitioning setting.
 
 Only matching filter semantics are ported. Meep's `periodic_axes` selects
-periodic boundaries; TAMA's option selects the axes to filter. They match here
+periodic boundaries. TAMA's option selects the axes to filter. They match here
 when both axes are periodic. Single-axis, nonperiodic, unequal-resolution,
 Gaussian, and cylindrical filter cases are outside this port.
 

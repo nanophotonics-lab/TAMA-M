@@ -3,7 +3,7 @@ from contextlib import contextmanager
 import numpy as np
 import pytest
 
-import tama_m as tm
+from tama_m.design_collection import _as_design_grid
 import tama_m.sampling_grid as sampling_grid
 
 
@@ -235,7 +235,7 @@ def _native_sampler(fake_native):
         sampling_grid.native_sampler = original_native
 
 
-def _exact_design_validation_case(*, center=None, material_factor=None, k_point=None):
+def _exact_design_validation_case(*, center=None, k_point=None):
     air = sampling_grid.mp.Medium(epsilon=1.0)
     dielectric = sampling_grid.mp.Medium(epsilon=4.0)
     center = center or sampling_grid.mp.Vector3()
@@ -244,35 +244,25 @@ def _exact_design_validation_case(*, center=None, material_factor=None, k_point=
         air,
         dielectric,
     )
-    design = tm.DesignGrid(
-        material_grid=material_grid,
+    design = sampling_grid.mp.Block(
         center=center,
         size=sampling_grid.mp.Vector3(0.5, 0.5),
-        shape=(2, 2),
-        background=air,
-        design_material=dielectric,
-        material_factor=material_factor,
+        material=material_grid,
     )
     sim = sampling_grid.mp.Simulation(
         cell_size=sampling_grid.mp.Vector3(6, 6),
         boundary_layers=[sampling_grid.mp.PML(1.0)],
-        geometry=[
-            sampling_grid.mp.Block(
-                center=center,
-                size=design.size,
-                material=material_grid,
-            )
-        ],
+        geometry=[design],
         resolution=10,
         eps_averaging=False,
         k_point=k_point or False,
     )
-    return sim, design
+    return sim, _as_design_grid(design, sim)
 
 
 def test_native_sampler_is_required_and_current():
     assert sampling_grid.native_sampler_available()
-    assert sampling_grid.native_sampler.API_VERSION == 17
+    assert sampling_grid.native_sampler.API_VERSION == 18
     assert all(
         callable(getattr(sampling_grid.native_sampler, name, None))
         for name in sampling_grid._REQUIRED_NATIVE_OPERATIONS
@@ -451,10 +441,12 @@ def test_native_design_rejects_design_overlapping_pml():
         sampling_grid.NativeDesignField(sim, sampling_grid.mp.Ez, design)
 
 
-def test_native_design_rejects_inconsistent_material_factor():
-    sim, design = _exact_design_validation_case(material_factor=2.0)
-    with pytest.raises(ValueError, match="MaterialGrid media contrast"):
-        sampling_grid.NativeDesignField(sim, sampling_grid.mp.Ez, design)
+def test_scalar_design_gradient_uses_signed_material_grid_contrast():
+    sim, design = _exact_design_validation_case()
+    assert sampling_grid._native_design_gradient_scale(sim, design) == 3.0
+    grid = design.material_grid
+    grid.medium1, grid.medium2 = grid.medium2, grid.medium1
+    assert sampling_grid._native_design_gradient_scale(sim, design) == -3.0
 
 
 def test_fast_point_monitor_uses_one_native_paired_point_plan():

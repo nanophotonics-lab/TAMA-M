@@ -5,6 +5,7 @@ import numpy as np
 import pytest
 
 import tama_m as tm
+from tama_m.sampling_grid import _validate_meep_symmetries
 
 
 def _problem(*, mirror, tensor=False, phase=1):
@@ -21,14 +22,7 @@ def _problem(*, mirror, tensor=False, phase=1):
     grid = mp.MaterialGrid(
         mp.Vector3(*shape), low, high, do_averaging=tensor, beta=8 if tensor else 0
     )
-    design = tm.DesignGrid(
-        material_grid=grid,
-        center=mp.Vector3(),
-        size=mp.Vector3(0.7, 0.7),
-        shape=shape,
-        background=low,
-        design_material=high,
-    )
+    design = mp.Block(size=mp.Vector3(0.7, 0.7), material=grid)
     sources = [
         mp.Source(
             mp.GaussianSource(0.7, fwidth=0.5),
@@ -51,7 +45,7 @@ def _problem(*, mirror, tensor=False, phase=1):
         resolution=14,
         courant=0.2,
         boundary_layers=[mp.PML(0.35)],
-        geometry=[mp.Block(center=design.center, size=design.size, material=grid)],
+        geometry=[design],
         sources=sources,
         eps_averaging=tensor,
         symmetries=[mp.Mirror(mp.Y, phase=phase)] if mirror else [],
@@ -62,7 +56,7 @@ def _problem(*, mirror, tensor=False, phase=1):
         t_final=24,
         dt=0.2 / 14,
         chunk_balancer=None,
-        target=tm.PointTarget(position=mp.Vector3(0.8, -0.23), component=mp.Ez),
+        target=tm.FieldTarget(positions=mp.Vector3(0.8, -0.23), component=mp.Ez),
     )
 
 
@@ -81,8 +75,8 @@ def test_mirror_matches_full_domain_value_and_symmetric_directional_derivative(
     full = _problem(mirror=False, tensor=tensor, phase=phase)
     reduced = _problem(mirror=True, tensor=tensor, phase=phase)
     if tensor:
-        # The unconstrained full-grid Jacobian is undefined at a zero normal;
-        # the Mirror-preserving directional derivative is still well-defined.
+        # The unconstrained full-grid Jacobian is undefined at a zero normal.
+        # The Mirror-preserving directional derivative is still well-defined.
         full_value, full_gradient = full.fom(weights), None
     else:
         full_value, full_gradient = full.fom_and_grad(weights)
@@ -127,8 +121,8 @@ def test_mirror_rejects_density_that_breaks_design_symmetry():
 
 def test_averaged_mirror_rejects_odd_center_interpolation_knot():
     objective = _problem(mirror=True)
-    objective.design.material_grid.do_averaging = True
-    objective.design.material_grid.beta = 8
+    objective.design.material.do_averaging = True
+    objective.design.material.beta = 8
     objective._simulation_spec.eps_averaging = True
     with pytest.raises(ValueError, match="even grid size"):
         objective.fom_and_grad(np.full(20, 0.4))
@@ -159,19 +153,11 @@ def _parity_problem(case, mirror):
         mp.Vector3(*shape), low, high, do_averaging=three_d, beta=8 if three_d else 0
     )
     size = mp.Vector3(0.6, 0.6, 0.6 if three_d else 0)
-    design = tm.DesignGrid(
-        material_grid=grid,
-        center=mp.Vector3(),
-        size=size,
-        shape=shape,
-        background=low,
-        design_material=high,
-    )
+    design = mp.Block(size=size, material=grid)
     simulation = tm.SimulationSpec(
         cell_size=mp.Vector3(2.25, 2.25, 2.25 if three_d else 0),
         resolution=8,
         courant=0.15,
-        dimensions=3 if three_d else 2,
         boundary_layers=[mp.PML(0.375)],
         eps_averaging=three_d,
         geometry=[mp.Block(size=size, material=grid)],
@@ -190,8 +176,8 @@ def _parity_problem(case, mirror):
         t_final=14,
         dt=0.15 / 8,
         chunk_balancer=None,
-        target=tm.PointTarget(
-            position=mp.Vector3(0.6, -0.23, -0.13 if three_d else 0),
+        target=tm.FieldTarget(
+            positions=mp.Vector3(0.6, -0.23, -0.13 if three_d else 0),
             component=component,
         ),
     ), [int(s.direction) for s in symmetries]
@@ -203,7 +189,7 @@ def test_mirror_component_parity_multiple_planes_and_three_dimensions(case):
     full, axes = _parity_problem(case, False)
     reduced, _ = _parity_problem(case, True)
     rng = np.random.default_rng(341)
-    weights = rng.uniform(0.2, 0.8, full.design.shape)
+    weights = rng.uniform(0.2, 0.8, full._design.shape)
     direction = rng.normal(size=weights.shape)
     for axis in axes:
         weights = (weights + np.flip(weights, axis)) / 2
@@ -249,6 +235,10 @@ def test_mirror_mpi2_chunk_boundary(case):
 def test_mirror_rejects_inactive_or_invalid_direction(direction):
     objective = _problem(mirror=False)
     objective._simulation_spec.symmetries = [mp.Mirror(direction)]
+    sim = objective._simulation_spec.make()
+    assert sim.structure is None
+    with pytest.raises(ValueError, match="active Cartesian"):
+        _validate_meep_symmetries(sim)
     with pytest.raises(ValueError, match="active Cartesian"):
         objective.fom(np.full(20, 0.4))
 
@@ -261,7 +251,7 @@ def test_mirror_mpi2_rejects_different_monitor_identity(mismatch):
     from tama_m import native_sampler
 
     objective = _problem(mirror=True)
-    objective.design.update_weights(np.full(20, 0.4))
+    objective.design.material.update_weights(np.full(20, 0.4))
     sim = objective._make_forward_simulation()
     sim.force_all_components = True
     try:
@@ -288,12 +278,11 @@ def _adaptive_problem(objective_type, *, mirror, **kwargs):
         dt=0.2 / 14,
         **kwargs,
     )
-    target = tm.PointTarget(position=mp.Vector3(0.8, -0.23), component=mp.Ez)
+    target = tm.FieldTarget(positions=mp.Vector3(0.8, -0.23), component=mp.Ez)
     if objective_type == "multi":
-        return tm.MultiTDAObjective(
+        return tm.BroadbandTDAObjective(
             targets=[target],
             wavelength_bands=[(1.1, 2.0)],
-            weights=[1.0],
             kernel_length=31,
             **common,
         )

@@ -1,9 +1,44 @@
-"""Shared fakes for TDA and MultiTDA objective tests."""
+"""Shared fakes for TDA and broadband objective tests."""
 
+from functools import partial
+
+import meep as mp
 import numpy as np
+import tama_m as tm
 
 from tama_m.native_design import _forward_derivative_into
 from tama_m.nyquist import _WindowedSincReconstructor
+
+
+def custom_make_spec(spec):
+    """Keep the scene and source placement, but construct fresh Meep objects."""
+    spec.make = partial(spec.make)
+
+
+def restartable_spec(monkeypatch, factory, *, dimensions=None, m=0):
+    """Exercise SimulationSpec.make while recording each Meep object it creates."""
+    cylindrical = dimensions == mp.CYLINDRICAL
+    cell = mp.Vector3(2, 0, 2) if cylindrical else mp.Vector3(2, 2)
+    spec = tm.SimulationSpec(
+        cell_size=cell,
+        dimensions=dimensions,
+        m=m,
+        eps_averaging=False,
+        chunk_layout="initial-layout",
+    )
+    spec.make_calls = []
+
+    def construct(**kwargs):
+        sources = kwargs.get("sources")
+        spec.make_calls.append(sources)
+        instance = factory(sources)
+        instance.is_cylindrical = cylindrical
+        instance.dimensions = mp.CYLINDRICAL if cylindrical else 2
+        instance.m = kwargs.get("m", 0)
+        return instance
+
+    monkeypatch.setattr(mp, "Simulation", construct)
+    return spec
 
 
 class _FakeFields:

@@ -11,7 +11,7 @@ from tama_m.sampling_grid import FastPointMonitor
 
 
 @pytest.mark.mpi2
-def test_configured_history_path_matches_legacy_native_path_exactly():
+def test_history_plans_match_point_samples_and_indexed_gradients():
     if mp.count_processors() != 2:
         pytest.skip("requires exactly two MPI ranks")
     assert tm.native_sampler_available()
@@ -38,11 +38,11 @@ def test_configured_history_path_matches_legacy_native_path_exactly():
         mp.Vector3(0.47, -0.33),
         mp.Vector3(-0.19, 0.51),
     ]
-    legacy_monitors = np.asarray(
+    point_samples = np.asarray(
         [sim.get_field_point(mp.Ez, position) for position in monitor_positions]
     )
     packed_monitors = FastPointMonitor(sim, mp.Ez, monitor_positions).sample()
-    assert np.array_equal(packed_monitors, legacy_monitors)
+    assert np.array_equal(packed_monitors, point_samples)
 
     call_counts = {"local": 0, "reduced": 0, "immediate": 0}
     original_local = sampling_grid.native_sampler.sample_component_point_plan_local_into
@@ -92,7 +92,7 @@ def test_configured_history_path_matches_legacy_native_path_exactly():
     assert reduced_monitor_history is local_monitor_history
     assert np.allclose(
         reduced_monitor_history,
-        np.tile(legacy_monitors, (3, 1)),
+        np.tile(point_samples, (3, 1)),
         rtol=1.0e-12,
         atol=1.0e-13,
     )
@@ -102,53 +102,53 @@ def test_configured_history_path_matches_legacy_native_path_exactly():
     local_indices, boundary_indices = field.history_sampling_indices()
     history_indices = np.concatenate([local_indices, boundary_indices])
 
-    legacy_values = field.sample_history_values(local_indices, boundary_indices)
-    configured_values = np.empty_like(legacy_values)
+    sampled_values = field.sample_history_values(local_indices, boundary_indices)
+    configured_values = np.empty_like(sampled_values)
     field.sample_history_values_into(
         local_indices,
         boundary_indices,
         configured_values,
     )
-    assert np.array_equal(configured_values, legacy_values)
+    assert np.array_equal(configured_values, sampled_values)
 
     with tempfile.TemporaryDirectory() as temp_dir:
         history = np.memmap(
             f"{temp_dir}/history.dat",
             mode="w+",
             dtype=np.complex128,
-            shape=(2, legacy_values.size),
+            shape=(2, sampled_values.size),
         )
         field.sample_history_values_into(
             local_indices,
             boundary_indices,
             history[1],
         )
-        assert np.array_equal(history[1], legacy_values)
+        assert np.array_equal(history[1], sampled_values)
         del history
 
-    configured_values64 = np.empty(legacy_values.shape, dtype=np.complex64)
+    configured_values64 = np.empty(sampled_values.shape, dtype=np.complex64)
     field.sample_history_values_into(
         local_indices,
         boundary_indices,
         configured_values64,
     )
-    assert np.array_equal(configured_values64, legacy_values.astype(np.complex64))
+    assert np.array_equal(configured_values64, sampled_values.astype(np.complex64))
 
     multipliers = (
         np.arange(history_indices.size, dtype=float)
         + 1j * np.arange(history_indices.size, dtype=float)[::-1]
     ) / max(history_indices.size, 1)
-    legacy_gradient = tm.FastGradientGrid(sim, mp.Ez, coords, coords)
-    legacy_gradient.accumulate_indexed(history_indices, multipliers)
-    legacy_result = legacy_gradient.finalize()
+    indexed_gradient = tm.FastGradientGrid(sim, mp.Ez, coords, coords)
+    indexed_gradient.accumulate_indexed(history_indices, multipliers)
+    indexed_result = indexed_gradient.finalize()
 
     configured_gradient = tm.FastGradientGrid(sim, mp.Ez, coords, coords)
     configured_gradient.configure_fixed_indices(history_indices)
     configured_gradient.accumulate_fixed(multipliers)
     configured_result = configured_gradient.finalize()
-    assert np.array_equal(configured_result, legacy_result)
+    assert np.array_equal(configured_result, indexed_result)
 
-    del configured_gradient, legacy_gradient, field
+    del configured_gradient, indexed_gradient, field
     gc.collect()
     sim.reset_meep()
 
@@ -224,5 +224,5 @@ def test_gradient_finalize_reduces_when_only_one_rank_accumulated():
 
 
 if __name__ == "__main__":
-    test_configured_history_path_matches_legacy_native_path_exactly()
+    test_history_plans_match_point_samples_and_indexed_gradients()
     test_gradient_finalize_reduces_when_only_one_rank_accumulated()

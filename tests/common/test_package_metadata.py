@@ -1,4 +1,11 @@
-from importlib.metadata import PackageNotFoundError, files, metadata, version
+import json
+from importlib.metadata import (
+    PackageNotFoundError,
+    distribution,
+    files,
+    metadata,
+    version,
+)
 from pathlib import Path
 
 import pytest
@@ -11,7 +18,7 @@ def test_package_and_distribution_versions_match():
 
 
 @pytest.mark.parametrize("distribution", ["tama-m", "tama-m-native"])
-def test_distribution_uses_gpl3_only_and_preserves_original_component_license(distribution):
+def test_distribution_license(distribution):
     try:
         package_metadata = metadata(distribution)
     except PackageNotFoundError:
@@ -19,11 +26,11 @@ def test_distribution_uses_gpl3_only_and_preserves_original_component_license(di
             pytest.skip("The native sampler is an optional distribution")
         raise
 
-    assert package_metadata["License-Expression"] == "GPL-3.0-only"
-    assert any(
-        str(path).endswith("/licenses/licenses/GPL-2.0-or-later.txt")
-        for path in files(distribution)
-    )
+    assert package_metadata["License-Expression"] == "GPL-3.0-or-later"
+    assert set(package_metadata.get_all("License-File", [])) == {
+        "LICENSE",
+        "THIRD_PARTY_NOTICES.txt",
+    }
 
 
 def test_wheel_contains_direct_modules_and_license_files():
@@ -31,12 +38,19 @@ def test_wheel_contains_direct_modules_and_license_files():
     assert (package_dir / "py.typed").is_file()
     assert not (package_dir / "backends").exists()
     for name in (
-        "tda_objective", "multi_tda_objective", "near2far",
-        "design_collection", "sampling_grid", "native_sampler",
+        "tda_objective",
+        "broadband_tda_objective",
+        "near2far",
+        "design_collection",
+        "sampling_grid",
+        "native_sampler",
     ):
         assert (package_dir / f"{name}.py").is_file()
-    distribution_files = [str(path) for path in files("tama-m")]
-    assert "tama_m/__init__.py" in distribution_files
+    installed = distribution("tama-m")
+    distribution_files = [str(path) for path in installed.files]
+    direct_url = json.loads(installed.read_text("direct_url.json") or "{}")
+    if not direct_url.get("dir_info", {}).get("editable", False):
+        assert "tama_m/__init__.py" in distribution_files
     assert not any(
         path.startswith(("tama/", "tama_meep/")) for path in distribution_files
     )
@@ -55,9 +69,7 @@ def test_native_wheel_contains_only_renamed_package():
         pytest.skip("The native sampler is an optional distribution")
 
     assert "tama_m_native/__init__.py" in distribution_files
-    assert not any(
-        path.startswith("tama_meep_native/") for path in distribution_files
-    )
+    assert not any(path.startswith("tama_meep_native/") for path in distribution_files)
 
 
 def test_native_dependency_is_optional():

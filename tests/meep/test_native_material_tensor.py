@@ -1,9 +1,11 @@
 """Directional checks for the actual averaged/tensor material operator."""
 
+from _objective_test_helpers import custom_make_spec
 import meep as mp
 import numpy as np
 import pytest
 
+from tama_m.design_collection import _as_design_grid
 import tama_m as tm
 
 
@@ -21,7 +23,7 @@ def _rotated_medium(eigenvalues, angles):
     )
 
 
-def _make_problem(case, *, sampling_interval=1, split=False, reuse_simulation=False):
+def _make_problem(case, *, sampling_interval=1, split=False, custom_make=False):
     three_d = case in (
         "tensor_3d",
         "tensor_3d_singleton",
@@ -62,15 +64,8 @@ def _make_problem(case, *, sampling_interval=1, split=False, reuse_simulation=Fa
         beta=beta,
         eta=0.42 if case in ("smooth_ez", "smooth_3d", "smooth_3d_singleton") else 0.5,
     )
-    design = tm.DesignGrid(
-        material_grid=material_grid,
-        center=center,
-        size=size,
-        shape=shape,
-        background=medium1,
-        design_material=medium2,
-    )
-    geometry = [mp.Block(center=center, size=size, material=material_grid)]
+    design = mp.Block(center=center, size=size, material=material_grid)
+    geometry = [design]
     if case in ("fixed_geometry", "fixed_tensor"):
         geometry.append(
             mp.Cylinder(
@@ -96,14 +91,15 @@ def _make_problem(case, *, sampling_interval=1, split=False, reuse_simulation=Fa
         ],
         resolution=resolution,
         courant=courant,
-        dimensions=3 if three_d else 2,
         eps_averaging=case not in ("tensor_hz", "fixed_tensor"),
         chunk_layout=mp.BinaryPartition(data=[(mp.X, 0.0), 0, 1]) if split else None,
     )
-    target = tm.PointTarget(
-        position=mp.Vector3(0.82, 0.23, -0.11 if three_d else 0),
+    target = tm.FieldTarget(
+        positions=mp.Vector3(0.82, 0.23, -0.11 if three_d else 0),
         component=component,
     )
+    if custom_make:
+        custom_make_spec(simulation)
     common = dict(
         design=design,
         simulation=simulation,
@@ -111,15 +107,12 @@ def _make_problem(case, *, sampling_interval=1, split=False, reuse_simulation=Fa
         dt=courant / resolution,
         sampling_interval=sampling_interval,
         chunk_balancer=None,
-        reuse_simulation=reuse_simulation,
     )
     if case == "tensor_hz":
-        return tm.MultiTDAObjective(
+        return tm.BroadbandTDAObjective(
             targets=[target],
             wavelength_bands=[(1.1, 2.0)],
-            weights=[1.0],
             kernel_length=31,
-            pixel_chunk="auto",
             **common,
         )
     return tm.TDAObjective(target=target, **common)
@@ -127,7 +120,7 @@ def _make_problem(case, *, sampling_interval=1, split=False, reuse_simulation=Fa
 
 def _design_and_direction(objective):
     rng = np.random.default_rng(7301)
-    count = int(np.prod(objective.design.shape))
+    count = int(np.prod(objective._design.shape))
     weights = rng.uniform(0.2, 0.8, count)
     direction = rng.uniform(-1, 1, count)
     return weights, direction / np.linalg.norm(direction)
@@ -181,7 +174,7 @@ def test_material_tensor_gradient_matches_two_step_directional_fd(case):
 def test_high_beta_averaged_gradient_matches_stable_directional_fd(case, beta):
     mp.verbosity(0)
     objective = _make_problem(case)
-    objective.design.material_grid.beta = beta
+    objective.design.material.beta = beta
     _check_directional_derivative(objective)
 
 
@@ -224,26 +217,21 @@ def _inverse_tensor_field(
         beta=beta,
         eta=eta,
     )
-    design = tm.DesignGrid(
-        material_grid=grid,
-        center=mp.Vector3(0.027, -0.031),
-        size=mp.Vector3(1.2, 1.2),
-        shape=(3, 3),
-        background=medium1,
-        design_material=medium2,
+    design = mp.Block(
+        center=mp.Vector3(0.027, -0.031), size=mp.Vector3(1.2, 1.2), material=grid
     )
     sim = mp.Simulation(
         cell_size=mp.Vector3(2, 2),
         resolution=20,
         force_all_components=True,
-        geometry=[mp.Block(center=design.center, size=design.size, material=grid)],
+        geometry=[design],
         eps_averaging=eps_averaging,
     )
     try:
         if mode == "tama":
             from tama_m.sampling_grid import _prepare_native_material
 
-            _prepare_native_material(sim, design)
+            _prepare_native_material(sim, _as_design_grid(design, sim))
         elif mode == "tensor":
             from tama_m_native import native_sampler
 
@@ -355,19 +343,21 @@ def test_tensor_averaging_reduces_to_meep_isotropic_operator():
 def test_uniform_mixed_averaged_grid_allows_forward_but_rejects_gradient(case):
     mp.verbosity(0)
     objective = _make_problem(case)
-    weights = np.full(int(np.prod(objective.design.shape)), 0.37)
+    weights = np.full(int(np.prod(objective._design.shape)), 0.37)
     assert np.isfinite(objective.fom(weights))
     with pytest.raises(RuntimeError, match="undefined interface normal"):
         objective.fom_and_grad(weights)
 
 
-@pytest.mark.parametrize("beta, density", [(0, 0.37), (16, 0.37), (16, 0.5), (64, 0.49)])
+@pytest.mark.parametrize(
+    "beta, density", [(0, 0.37), (16, 0.37), (16, 0.5), (64, 0.49)]
+)
 def test_uniform_isotropic_2d_ez_averaging_gradient_matches_fd(beta, density):
     mp.verbosity(0)
     objective = _make_problem("smooth_ez")
-    objective.design.material_grid.beta = beta
-    objective.design.material_grid.eta = 0.5
-    weights = np.full(int(np.prod(objective.design.shape)), density)
+    objective.design.material.beta = beta
+    objective.design.material.eta = 0.5
+    weights = np.full(int(np.prod(objective._design.shape)), density)
     value, gradient = objective.fom_and_grad(weights)
     gradient = np.asarray(gradient).ravel()
     assert np.isfinite(value) and np.isfinite(gradient).all()
@@ -389,9 +379,9 @@ def test_uniform_isotropic_2d_ez_averaging_gradient_matches_fd(beta, density):
 def test_hard_projection_away_from_threshold_has_zero_gradient():
     mp.verbosity(0)
     objective = _make_problem("fixed_geometry")
-    objective.design.material_grid.beta = np.inf
+    objective.design.material.beta = np.inf
     value, gradient = objective.fom_and_grad(
-        np.full(int(np.prod(objective.design.shape)), 0.2)
+        np.full(int(np.prod(objective._design.shape)), 0.2)
     )
     assert np.isfinite(value)
     np.testing.assert_array_equal(gradient, np.zeros_like(gradient))
@@ -407,21 +397,21 @@ def test_hard_projection_away_from_threshold_has_zero_gradient():
 def test_projection_threshold_rejects_undefined_gradient(beta, eta, message):
     mp.verbosity(0)
     objective = _make_problem("fixed_geometry")
-    objective.design.material_grid.beta = beta
-    objective.design.material_grid.eta = eta
+    objective.design.material.beta = beta
+    objective.design.material.eta = eta
     with pytest.raises(RuntimeError, match=message):
-        objective.fom_and_grad(np.full(int(np.prod(objective.design.shape)), eta))
+        objective.fom_and_grad(np.full(int(np.prod(objective._design.shape)), eta))
 
 
 @pytest.mark.parametrize("case", ["tensor_xz_2d", "smooth_3d"])
 def test_reused_tensor_simulation_matches_fresh_after_design_update(case):
     mp.verbosity(0)
-    reused = _make_problem(case, reuse_simulation=True)
+    reused = _make_problem(case)
     weights, direction = _design_and_direction(reused)
     reused.fom_and_grad(weights)
     updated = weights + 0.01 * direction
     reused_value, reused_gradient = reused.fom_and_grad(updated)
-    fresh = _make_problem(case)
+    fresh = _make_problem(case, custom_make=True)
     fresh_value, fresh_gradient = fresh.fom_and_grad(updated)
     np.testing.assert_allclose(reused_value, fresh_value, rtol=1e-12, atol=1e-12)
     np.testing.assert_allclose(reused_gradient, fresh_gradient, rtol=1e-11, atol=1e-12)
@@ -431,7 +421,7 @@ def test_reused_tensor_simulation_matches_fresh_after_design_update(case):
 def test_reused_tensor_material_plans_are_built_once_per_evaluation(monkeypatch, case):
     from tama_m import sampling_grid
 
-    objective = _make_problem(case, reuse_simulation=True)
+    objective = _make_problem(case)
     weights, direction = _design_and_direction(objective)
     create_plan = sampling_grid.native_sampler.create_native_design_plan
     calls = []
@@ -456,13 +446,13 @@ def test_tensor_history_stores_shared_forward_samples_once():
 
     objective = _make_problem("tensor_hz")
     weights, _ = _design_and_direction(objective)
-    objective.design.update_weights(weights)
+    objective.design.material.update_weights(weights)
     sim = objective._make_forward_simulation()
     fields = []
     try:
         sim.init_sim()
         fields = [
-            NativeDesignField(sim, component, objective.design)
+            NativeDesignField(sim, component, objective._design)
             for component in (mp.Ex, mp.Ey, mp.Ez)
         ]
         history_width = sum(field.local_size for field in fields)
@@ -485,7 +475,7 @@ def test_tensor_history_rejects_different_shared_sample_mapping():
     for cut in (-0.15, 0.15):
         objective = _make_problem("tensor_hz")
         weights, _ = _design_and_direction(objective)
-        objective.design.update_weights(weights)
+        objective.design.material.update_weights(weights)
         objective._simulation_spec.chunk_layout = mp.BinaryPartition(
             data=[(mp.X, cut), 0, 0]
         )
@@ -494,7 +484,7 @@ def test_tensor_history_rejects_different_shared_sample_mapping():
         try:
             sim.init_sim()
             if signature is None:
-                field = NativeDesignField(sim, mp.Ex, objective.design)
+                field = NativeDesignField(sim, mp.Ex, objective._design)
                 signature = field.signature.copy()
             else:
                 # Both layouts have the same contribution coordinates and width.
@@ -502,7 +492,7 @@ def test_tensor_history_rejects_different_shared_sample_mapping():
                     RuntimeError, match="different rank-local Yee layouts"
                 ):
                     field = NativeDesignField(
-                        sim, mp.Ex, objective.design, expected_signature=signature
+                        sim, mp.Ex, objective._design, expected_signature=signature
                     )
         finally:
             if field is not None:
@@ -537,12 +527,12 @@ def test_averaging_quadrature_tolerance_cap_preserves_stricter_values(
     from tama_m.sampling_grid import _prepare_native_material
 
     objective = _make_problem("smooth_hz")
-    objective.design.material_grid.do_averaging = do_averaging
+    objective.design.material.do_averaging = do_averaging
     sim = objective._simulation_spec.make()
     sim.eps_averaging = eps_averaging
     sim.subpixel_tol = requested
     try:
-        _prepare_native_material(sim, objective.design)
+        _prepare_native_material(sim, objective._design)
         assert sim.subpixel_tol == expected
     finally:
         sim.reset_meep()
@@ -561,7 +551,7 @@ def test_loose_averaging_tolerance_requires_fresh_simulation(initialize_fields):
         else:
             sim._init_structure(sim.k_point)
         with pytest.raises(ValueError, match="uninitialized|fresh"):
-            _prepare_native_material(sim, objective.design)
+            _prepare_native_material(sim, objective._design)
         assert sim.subpixel_tol == 1e-4
     finally:
         sim.reset_meep()

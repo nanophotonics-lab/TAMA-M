@@ -1,3 +1,6 @@
+import ctypes.util
+import runpy
+
 import meep as mp
 import numpy as np
 
@@ -126,8 +129,8 @@ def test_windowed_sinc_default_matches_explicit_kaiser_six():
 
     assert np.array_equal(default._weight_matrix, explicit._weight_matrix)
     offsets = np.arange(-default.half_width + 1, default.half_width + 1)
-    legacy_weights = np.zeros_like(default._weight_matrix)
-    legacy_weights[0, np.flatnonzero(offsets == 0)[0]] = 1.0
+    kaiser_weights = np.zeros_like(default._weight_matrix)
+    kaiser_weights[0, np.flatnonzero(offsets == 0)[0]] = 1.0
     for phase in range(1, default.sampling_interval):
         distance = phase / default.sampling_interval - offsets
         normalized_distance = distance / default.half_width
@@ -136,8 +139,8 @@ def test_windowed_sinc_default_matches_explicit_kaiser_six():
         ) / np.i0(6.0)
         weights = np.sinc(distance) * window
         weights[np.abs(distance) >= default.half_width] = 0.0
-        legacy_weights[phase] = weights / np.sum(weights)
-    assert np.array_equal(default._weight_matrix, legacy_weights)
+        kaiser_weights[phase] = weights / np.sum(weights)
+    assert np.array_equal(default._weight_matrix, kaiser_weights)
 
 
 def test_windowed_sinc_supports_configurable_windows_and_aliases():
@@ -229,36 +232,16 @@ def test_windowed_sinc_kaiser_zero_matches_rectangular():
     )
 
 
-def test_windowed_sinc_does_not_raise_existing_blas_thread_limit(monkeypatch):
-    setter_calls = []
-    monkeypatch.setattr(nyquist_module, "_OPENBLAS_GET_THREADS", lambda: 1)
-    monkeypatch.setattr(
-        nyquist_module,
-        "_OPENBLAS_SET_LOCAL_THREADS",
-        setter_calls.append,
-    )
-    monkeypatch.setattr(nyquist_module, "_RECONSTRUCTION_BLAS_THREADS", 8)
+def test_reconstruction_uses_numpy_without_loading_system_blas(monkeypatch):
+    def reject_lookup(name):
+        raise AssertionError(f"Unexpected shared-library lookup: {name}")
+
+    monkeypatch.setattr(ctypes.util, "find_library", reject_lookup)
+    reconstructor = runpy.run_path(nyquist_module.__file__)[
+        "_WindowedSincReconstructor"
+    ]
     history = np.ones((5, 2), dtype=np.complex128)
-
-    _WindowedSincReconstructor(history, 2).sample_at(1)
-
-    assert setter_calls == []
-
-
-def test_reconstruction_blas_thread_limit_is_restored(monkeypatch):
-    setter_calls = []
-    monkeypatch.setattr(nyquist_module, "_OPENBLAS_GET_THREADS", lambda: 16)
-    monkeypatch.setattr(
-        nyquist_module,
-        "_OPENBLAS_SET_LOCAL_THREADS",
-        setter_calls.append,
-    )
-    monkeypatch.setattr(nyquist_module, "_RECONSTRUCTION_BLAS_THREADS", 4)
-
-    with nyquist_module._limited_reconstruction_blas_threads():
-        pass
-
-    assert setter_calls == [4, 16]
+    assert np.isfinite(reconstructor(history, 2).sample_at(1)).all()
 
 
 def test_windowed_sinc_preserves_every_sparse_node_and_terminal_row():

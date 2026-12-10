@@ -1,13 +1,13 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 # Meep fixture copyright (C) 2005-2026 Massachusetts Institute of Technology.
-"""TAMA adaptation of Meep 1.34's off-diagonal adjoint regression.
+"""TAMA adaptation of Meep's off-diagonal adjoint regression.
 
 Upstream: NanoComp/meep@3e7b7fee0da4a9b91b07acd9f71d35d674396563,
 python/tests/test_adjoint_solver.py::TestAdjointSolver.test_offdiagonal.
 The dielectric tensor, geometry, resolution, design mesh, random seed,
 conic filter, perturbation, and 0.002 single-frequency tolerance are retained.
 The objective is TDA point-field energy instead of frequency-domain mode
-coefficients; source bandwidth is 0.2*fcen instead of 0.05*fcen, with a fixed
+coefficients. The source bandwidth is 0.2*fcen instead of 0.05*fcen, with a fixed
 120-unit recording and stride 2. Central differences at dp and dp/2 also
 check step stability. The averaging-on case extends the upstream fixture
 with beta=8 and do_averaging=True.
@@ -38,14 +38,7 @@ def _problem(averaging):
         do_averaging=averaging,
         beta=8 if averaging else 0,
     )
-    design = tm.DesignGrid(
-        material_grid=grid,
-        center=mp.Vector3(),
-        size=mp.Vector3(1.5, 1.5),
-        shape=(91, 91),
-        background=mp.air,
-        design_material=sapphire,
-    )
+    design = mp.Block(size=mp.Vector3(1.5, 1.5), material=grid)
     fcen = 1 / 1.55
     simulation = tm.SimulationSpec(
         cell_size=mp.Vector3(5, 5),
@@ -54,7 +47,7 @@ def _problem(averaging):
             mp.Block(
                 size=mp.Vector3(mp.inf, 1, mp.inf), material=mp.Medium(epsilon=12)
             ),
-            mp.Block(center=design.center, size=design.size, material=grid),
+            design,
         ],
         sources=[
             mp.EigenModeSource(
@@ -65,13 +58,11 @@ def _problem(averaging):
             )
         ],
         resolution=30,
-        courant=0.5,
-        eps_averaging=True,
     )
     return tm.TDAObjective(
         design=design,
         simulation=simulation,
-        target=tm.PointTarget(position=mp.Vector3(1.5, 0), component=mp.Ez),
+        target=tm.FieldTarget(positions=mp.Vector3(1.5, 0), component=mp.Ez),
         t_final=120,
         dt=0.5 / 30,
         sampling_interval=2,
@@ -117,7 +108,7 @@ def test_upstream_offdiagonal_fixture_tama_gradient(averaging, monkeypatch):
         print(
             json.dumps(
                 dict(
-                    fixture="meep-1.34-offdiagonal",
+                    fixture="meep-offdiagonal",
                     averaging=averaging,
                     value=float(value),
                     adjoint=adjoint,

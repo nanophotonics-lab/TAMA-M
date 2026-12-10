@@ -1,3 +1,4 @@
+from _objective_test_helpers import custom_make_spec
 import meep as mp
 import numpy as np
 import pytest
@@ -7,7 +8,7 @@ import tama_m as tm
 
 def _make_objective(
     *,
-    reuse_simulation=False,
+    custom_make=False,
     use_simulation_spec=False,
     target_on_boundary=False,
     regional_target=False,
@@ -47,23 +48,9 @@ def _make_objective(
         mp.Vector3(2, 2),
         air,
         dielectric,
-        do_averaging=False,
     )
-    design = tm.DesignGrid(
-        material_grid=material_grid,
-        center=design_center,
-        size=design_size,
-        shape=(2, 2),
-        background=air,
-        design_material=dielectric,
-    )
-    geometry = [
-        mp.Block(
-            center=design_center,
-            size=design_size,
-            material=material_grid,
-        )
-    ]
+    design = mp.Block(center=design_center, size=design_size, material=material_grid)
+    geometry = [design]
 
     def sim_factory(sources=None):
         return mp.Simulation(
@@ -87,14 +74,16 @@ def _make_objective(
             )
         }
         if (
-            reuse_simulation
-            or use_simulation_spec
+            use_simulation_spec
+            or custom_make
             or regional_target
             or flux_target
             or eigenmode_target
         )
         else {"sim_factory": sim_factory}
     )
+    if custom_make:
+        custom_make_spec(simulation_args["simulation"])
     target_args = (
         {
             "target": tm.EigenmodeCoefficientTarget(
@@ -127,20 +116,18 @@ def _make_objective(
             if flux_target
             else (
                 {
-                    "target": tm.FieldRegionTarget(
+                    "target": tm.FieldTarget(
                         positions=(
                             monitor_position + mp.Vector3(0.0, -0.1),
                             monitor_position + mp.Vector3(0.0, 0.1),
                         ),
                         component=mp.Ez,
                         sample_shape=(2,),
-                        spatial_weights=(0.75, 1.25),
                     )
                 }
                 if regional_target
                 else {
-                    "monitor_position": monitor_position,
-                    "component": mp.Ez,
+                    "target": tm.FieldTarget(monitor_position, mp.Ez),
                 }
             )
         )
@@ -152,7 +139,6 @@ def _make_objective(
         sampling_interval=sampling_interval,
         max_frequency=max_frequency,
         reconstruction_window=reconstruction_window,
-        reuse_simulation=reuse_simulation,
         **(
             callbacks
             if callbacks is not None
@@ -160,7 +146,7 @@ def _make_objective(
                 {}
                 if flux_target or eigenmode_target
                 else {
-                    "fom_fn": lambda history, sample_dt: float(
+                    "objective": lambda history, sample_dt: float(
                         0.5 * np.sum(np.abs(history) ** 2) * sample_dt
                     ),
                     "adjoint_signal_fn": (
@@ -185,7 +171,7 @@ def test_tda_rank_local_callback_failure_is_synchronized(
     if mp.count_processors() < 2:
         pytest.skip("requires at least two MPI ranks")
 
-    def fom_fn(history, dt):
+    def objective(history, dt):
         if failure_stage == "fom" and mp.my_rank() == 1:
             raise ValueError("intentional FoM callback failure")
         return float(0.5 * np.sum(np.abs(history) ** 2) * dt)
@@ -198,7 +184,7 @@ def test_tda_rank_local_callback_failure_is_synchronized(
     objective = _make_objective(
         use_simulation_spec=True,
         flux_target=flux_target,
-        callbacks={"fom_fn": fom_fn, "adjoint_signal_fn": adjoint_signal_fn},
+        callbacks={"objective": objective, "adjoint_signal_fn": adjoint_signal_fn},
     )
     expected_error = ValueError if mp.my_rank() == 1 else RuntimeError
     message = "intentional.*callback failure" if mp.my_rank() == 1 else "another.*rank"
@@ -214,7 +200,7 @@ def test_tda_rank_local_adjoint_shape_failure_is_synchronized():
     objective = _make_objective(
         use_simulation_spec=True,
         callbacks={
-            "fom_fn": lambda history, dt: float(
+            "objective": lambda history, dt: float(
                 0.5 * np.sum(np.abs(history) ** 2) * dt
             ),
             "adjoint_signal_fn": lambda history, dt: np.conjugate(
@@ -237,7 +223,7 @@ def test_tda_callback_failure_stays_within_active_process_group():
     group_index = mp.divide_parallel_processes(2)
     try:
 
-        def fom_fn(history, dt):
+        def objective(history, dt):
             if group_index == 0 and mp.my_rank() == 1:
                 raise ValueError("intentional subgroup callback failure")
             return float(0.5 * np.sum(np.abs(history) ** 2) * dt)
@@ -245,7 +231,7 @@ def test_tda_callback_failure_stays_within_active_process_group():
         objective = _make_objective(
             use_simulation_spec=True,
             callbacks={
-                "fom_fn": fom_fn,
+                "objective": objective,
                 "adjoint_signal_fn": lambda history, dt: np.conjugate(history),
             },
         )
@@ -273,25 +259,19 @@ def test_tda_simulation_reuse_matches_separate_simulations():
         (False, False, True),
     ):
         separate_value, separate_gradient = _make_objective(
+            custom_make=True,
+            target_on_boundary=True,
+            regional_target=regional_target,
+            flux_target=flux_target,
+            eigenmode_target=eigenmode_target,
+        ).evaluate(np.zeros(4))
+        reused_value, reused_gradient = _make_objective(
             use_simulation_spec=True,
             target_on_boundary=True,
             regional_target=regional_target,
             flux_target=flux_target,
             eigenmode_target=eigenmode_target,
-        ).evaluate(
-            np.zeros(4),
-            need_gradient=True,
-        )
-        reused_value, reused_gradient = _make_objective(
-            reuse_simulation=True,
-            target_on_boundary=True,
-            regional_target=regional_target,
-            flux_target=flux_target,
-            eigenmode_target=eigenmode_target,
-        ).evaluate(
-            np.zeros(4),
-            need_gradient=True,
-        )
+        ).evaluate(np.zeros(4))
 
         assert np.allclose(
             reused_value,
@@ -314,15 +294,9 @@ def test_tda_nyquist_frequency_matches_explicit_interval():
     assert tm.native_sampler_available()
 
     explicit_objective = _make_objective(sampling_interval=2)
-    explicit_value, explicit_gradient = explicit_objective.evaluate(
-        np.zeros(4),
-        need_gradient=True,
-    )
+    explicit_value, explicit_gradient = explicit_objective.evaluate(np.zeros(4))
     nyquist_objective = _make_objective(max_frequency=3.0)
-    nyquist_value, nyquist_gradient = nyquist_objective.evaluate(
-        np.zeros(4),
-        need_gradient=True,
-    )
+    nyquist_value, nyquist_gradient = nyquist_objective.evaluate(np.zeros(4))
 
     assert explicit_objective.last_sampling_interval == 2
     assert nyquist_objective.last_sampling_interval == 2
@@ -345,10 +319,7 @@ def test_tda_nyquist_alignment_preserves_objective_value():
         t_final=0.26,
         max_frequency=2.5,
     )
-    nyquist_value_with_gradient, _ = nyquist_objective.evaluate(
-        design,
-        need_gradient=True,
-    )
+    nyquist_value_with_gradient, _ = nyquist_objective.evaluate(design)
     nyquist_value_only, _ = nyquist_objective.evaluate(
         design,
         need_gradient=False,
@@ -374,12 +345,12 @@ def test_tda_nyquist_gradient_matches_full_rate_after_field_decay():
     _, full_gradient = _make_objective(
         sampling_interval=1,
         t_final=8.0,
-    ).evaluate(design, need_gradient=True)
+    ).evaluate(design)
     _, sparse_gradient = _make_objective(
         sampling_interval=2,
         t_final=8.0,
         reconstruction_window="hann",
-    ).evaluate(design, need_gradient=True)
+    ).evaluate(design)
 
     relative_error = np.linalg.norm(sparse_gradient - full_gradient) / np.linalg.norm(
         full_gradient

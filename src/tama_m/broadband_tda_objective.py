@@ -1,43 +1,46 @@
+from copy import copy
 import gc
-import tempfile
 import time
-from typing import Callable, Optional, Sequence, Tuple, Union
+from typing import TYPE_CHECKING, Callable, Optional, Sequence, Tuple, Union
 
-from autograd import grad, value_and_grad
 import meep as mp
 import numpy as np
 from scipy.fft import fft, ifft, irfft, next_fast_len, rfft
 from scipy.signal import firwin2
 
+if TYPE_CHECKING:
+    from meep.adjoint import DesignRegion
+
 from .objectives import (
+    _component_fields,
+    _component_field_pullback,
+    _objective_value_and_grad,
     _adjoint_source_time,
     _adjoint_indexed_profile_sources,
     _adjoint_point_sources,
     _electric_components,
     _is_cartesian_2d_simulation,
     _is_cylindrical_simulation,
-    _is_magnetic_component,
-    _is_zero_source_size,
+    _field_component_fom,
     _sample_time_from_simulation,
     _simulation_time_step,
     _shift_tabulated_cubic_source,
-    _tabulated_cubic_source as _shared_tabulated_cubic_source,
-    _tabulated_cubic_sources as _shared_tabulated_cubic_sources,
-    _validate_adjoint_source_amplitudes,
+    _tabulated_cubic_sources,
     _validate_cylindrical_axis_target,
     _validate_cylindrical_target_position,
+    _warn_if_target_in_pml,
     _validate_indexed_monitor_support,
-    _validate_logical_adjoint_source_amplitudes,
 )
 from .sampling_grid import (
     FastEigenmodeOverlapMonitor,
     FastFieldGrid,
     FastPointMonitor,
-    _require_no_meep_symmetries,
+    _validate_meep_symmetries,
     history_storage_dtype,
     _prepare_native_material,
 )
 from .design_collection import (
+    _apply_design_update,
     _DesignCollection,
     _resolve_designs,
     _collection_components as _native_design_components,
@@ -45,6 +48,7 @@ from .design_collection import (
     _collection_requires_all_material_components as _requires_all_material_components,
 )
 from .native_design import (
+    _make_history_memmap,
     _NativeDesignAccumulator,
     _NativeDesignHistorySet,
     _run_native_adjoint_loop,
@@ -52,17 +56,19 @@ from .native_design import (
     _native_forward_step_count,
 )
 from .specs import (
-    DesignGrid,
     EigenmodeCoefficientTarget,
-    FieldRegionTarget,
+    FieldTarget,
     FluxTarget,
     Near2FarTarget,
-    PointTarget,
     SimulationSpec,
+    _resolve_target_region,
+    _can_restart_forward,
+    _refresh_layout_spec,
+    _spec_for_factory,
+    _validate_field_components,
 )
 from .flux import (
     _validate_cylindrical_surface,
-    flux_component_pairs,
     power_history,
     power_history_pullback,
 )
@@ -83,6 +89,8 @@ from .nyquist import (
     nyquist_sampling_interval,
 )
 
+_DEFAULT_KERNEL_LENGTH = 2001
+
 _NEAR2FAR_SAMPLING_ATTRIBUTES = (
     "t_final",
     "dt",
@@ -97,50 +105,8 @@ _NEAR2FAR_SAMPLING_ATTRIBUTES = (
 )
 
 
-def _tabulated_cubic_source(times: np.ndarray, values: np.ndarray):
-    """Return one native complex cubic callable."""
-    return _shared_tabulated_cubic_source(times, values)
-
-
-def _tabulated_cubic_sources(times: np.ndarray, values: np.ndarray):
-    """Build compact shared cubic B-spline callables."""
-    return _shared_tabulated_cubic_sources(times, values)
-
-
-def _normalize_band_callbacks(callbacks, band_count: int, name: str):
-    """Broadcast one callback or validate one optional callback per band."""
-    if callbacks is None:
-        return (None,) * band_count
-    if callable(callbacks):
-        return (callbacks,) * band_count
-    if isinstance(callbacks, (str, bytes)) or not isinstance(
-        callbacks,
-        Sequence,
-    ):
-        raise TypeError(f"{name} must be callable or a sequence of optional callables")
-    normalized = tuple(callbacks)
-    if len(normalized) != band_count:
-        raise ValueError(f"{name} sequence must match the number of wavelength bands")
-    if any(callback is not None and not callable(callback) for callback in normalized):
-        raise TypeError(f"{name} sequence entries must be callable or None")
-    return normalized
-
-
-def _validate_band_callback_pairs(fom_fns, adjoint_signal_fns) -> None:
-    for band_index, (fom_fn, adjoint_signal_fn) in enumerate(
-        zip(fom_fns, adjoint_signal_fns)
-    ):
-        if adjoint_signal_fn is not None and fom_fn is None:
-            raise ValueError(
-                f"band {band_index} adjoint_signal_fn requires fom_fn "
-                "so the objective value and derivative remain consistent"
-            )
-
-
 def _validate_wavelength_bands(wavelength_bands) -> tuple[tuple[float, float], ...]:
     bands = tuple(wavelength_bands)
-    if not bands:
-        raise ValueError("wavelength_bands must not be empty")
     validated = []
     for band_index, band in enumerate(bands):
         try:
@@ -214,7 +180,7 @@ def bandpass_kernel(
     f_low: float,
     f_high: float,
     dt: float,
-    length: int,
+    length: int = _DEFAULT_KERNEL_LENGTH,
     *,
     window: Optional[str] = "hamming",
     window_params=None,
@@ -225,12 +191,12 @@ def bandpass_kernel(
         f_low: Lower band edge in Meep frequency units.
         f_high: Upper band edge in Meep frequency units.
         dt: Time step of the sampled signal.
-        length: Number of samples in the finite impulse response kernel.
+        length: Number of samples in the finite impulse response kernel (default 2001).
         window: NumPy window used to taper the finite impulse response.
             Supported values are `rectangular`/`None`, `hamming`, `hann`,
-            `blackman`, `bartlett`, and `kaiser`; `none`, `boxcar`, and
+            `blackman`, `bartlett`, and `kaiser`. The names `none`, `boxcar`, and
             `hanning` are accepted aliases.
-        window_params: Optional window parameters. Currently only
+        window_params: Optional window parameters. Only
             `window="kaiser"` uses this, with `{"beta": value}`.
 
     Returns:
@@ -258,6 +224,14 @@ def bandpass_kernel(
         2 * f_low * tau
     )
     kernel *= _numpy_window(window, kernel.size, window_params)
+    # NumPy's two Blackman endpoints can retain floating-point roundoff.
+    if not np.any(kernel) or (
+        length == 2 and window is not None and window.lower() == "blackman"
+    ):
+        raise ValueError(
+            f"The {window} window gives a zero {length}-tap FIR kernel. "
+            "Use more taps or a different window."
+        )
 
     f_center = 0.5 * (f_low + f_high)
     response = np.sum(kernel * np.exp(-2j * np.pi * f_center * tau)) * dt
@@ -267,41 +241,45 @@ def bandpass_kernel(
     return kernel
 
 
-def _validate_power_complementary_bands(
-    wavelength_bands: Sequence[tuple[float, float]],
-) -> None:
-    if len(wavelength_bands) < 2:
-        raise ValueError("power_complementary filter_bank requires at least two bands")
-    for left, right in zip(wavelength_bands[:-1], wavelength_bands[1:]):
-        if not np.isclose(left[1], right[0], rtol=1.0e-12, atol=0.0):
-            raise ValueError(
-                "power_complementary wavelength bands must be ordered " "and contiguous"
-            )
+def _bands_are_contiguous(bands: Sequence[tuple[float, float]]) -> bool:
+    return all(
+        np.isclose(left[1], right[0], rtol=1.0e-12, atol=0.0)
+        for left, right in zip(bands, bands[1:])
+    )
 
 
 def _power_complementary_kernels(
     wavelength_bands: Sequence[tuple[float, float]],
     dt: float,
     length: int,
-    transition_width: float,
-) -> list[np.ndarray]:
+    transition_width: Optional[float],
+    *,
+    automatic: bool,
+) -> tuple[list[np.ndarray], float]:
     """Return an approximately power-complementary linear-phase FIR bank."""
     sample_frequency = 1.0 / dt
     nyquist_frequency = 0.5 * sample_frequency
-    half_transition = 0.5 * transition_width
     frequency_bands = tuple(
         (1.0 / lambda_max, 1.0 / lambda_min)
         for lambda_min, lambda_max in wavelength_bands
     )
     outer_low = frequency_bands[-1][0]
     outer_high = frequency_bands[0][1]
+    minimum_bandwidth = min(f_high - f_low for f_low, f_high in frequency_bands)
+    width_clamped = False
+    if transition_width is None:
+        transition_width = 2.0 / (length * dt)
+        limit = min(minimum_bandwidth, outer_low, nyquist_frequency - outer_high)
+        if automatic and 0.0 < limit <= transition_width:
+            transition_width = 0.5 * limit
+            width_clamped = True
+    half_transition = 0.5 * transition_width
     if outer_low - transition_width <= 0.0:
         raise ValueError("transition_width extends below zero frequency")
     if outer_high + transition_width >= nyquist_frequency:
         raise ValueError(
-            "transition_width extends to or above the temporal Nyquist " "frequency"
+            "transition_width extends to or above the temporal Nyquist frequency"
         )
-    minimum_bandwidth = min(f_high - f_low for f_low, f_high in frequency_bands)
     if transition_width >= minimum_bandwidth:
         raise ValueError("transition_width must be smaller than every band width")
 
@@ -344,7 +322,13 @@ def _power_complementary_kernels(
     upper_coordinate = (design_frequencies[upper_taper] - outer_high) / transition_width
     target_power[0, upper_taper] = np.cos(0.5 * np.pi * upper_coordinate) ** 2
 
-    return [
+    if width_clamped and np.any(target_power.max(axis=1) <= np.finfo(float).eps):
+        raise ValueError(
+            "A wavelength band is unresolved on the power-complementary FIR "
+            "design grid. Increase kernel_length"
+        )
+
+    kernels = [
         firwin2(
             length,
             design_frequencies,
@@ -356,6 +340,7 @@ def _power_complementary_kernels(
         / dt
         for power in target_power
     ]
+    return kernels, transition_width
 
 
 def temporal_convolve_signal(
@@ -486,10 +471,17 @@ def temporal_convolve_signal_transpose(
 ) -> np.ndarray:
     """Apply the exact Hermitian adjoint of `temporal_convolve_signal()`.
 
-    Apply valid convolution with the conjugate-reversed kernel, returning
-    N = signal.shape[0] - kernel.size + 1 samples; N must be positive. For real
-    kernels this is also the ordinary transpose. Integer and boolean signals
-    are promoted to floating point.
+    Args:
+        signal: Array on the forward convolution's output grid. Axis zero
+            contains time samples and must be at least as long as the kernel.
+        kernel: Nonempty one-dimensional array used for the forward convolution.
+        dt: Time step used to scale the forward convolution.
+
+    Returns:
+        Valid convolution with the conjugate-reversed kernel. Its time axis
+        has signal.shape[0] - kernel.size + 1 samples. Remaining axes keep
+        their original shape. Integer and boolean inputs produce floating-point
+        or complex output.
     """
     signal = np.asarray(signal)
     kernel = np.asarray(kernel)
@@ -509,7 +501,13 @@ def temporal_convolve_signal_transpose(
 
 
 class _TemporalFilterCache:
-    """Reuse raw-channel FFTs within one evaluation, with a fixed byte budget."""
+    """Reuse raw-channel FFTs within one evaluation, with a fixed byte budget.
+
+    Args:
+        signals: Time samples along the first axis and target channels along the second.
+        kernel_length: Number of taps per filter.
+        max_cache_bytes: Maximum storage for cached transforms, in bytes.
+    """
 
     def __init__(self, signals, kernel_length, *, max_cache_bytes=64 * 1024**2):
         self.signals = np.asarray(signals)
@@ -521,6 +519,13 @@ class _TemporalFilterCache:
         self._kernels = {}
 
     def convolve(self, kernel, dt, columns=None):
+        """Apply a temporal filter to the selected channels.
+
+        Args:
+            kernel: One-dimensional array of filter coefficients.
+            dt: Time interval between samples, used to scale the convolution.
+            columns: Channel indices or slice. The default selects all channels.
+        """
         kernel = np.asarray(kernel)
         columns = slice(None) if columns is None else columns
         selected_columns = np.atleast_1d(np.arange(self.signals.shape[1])[columns])
@@ -530,7 +535,9 @@ class _TemporalFilterCache:
             or not self.signals.shape[0]
             or not selected_columns.size
         ):
-            return temporal_convolve_signal(self.signals[:, selected_columns], kernel, dt)
+            return temporal_convolve_signal(
+                self.signals[:, selected_columns], kernel, dt
+            )
         output_dtype = (
             self.signals.dtype
             if np.issubdtype(self.signals.dtype, np.inexact)
@@ -559,8 +566,10 @@ class _TemporalFilterCache:
         kernel_spectrum = self._kernels.get(kernel_key)
         if kernel_spectrum is None:
             kernel_dtype = (
-                np.float32 if real_itemsize <= 4 else np.float64
-            ) if use_real else complex_dtype
+                (np.float32 if real_itemsize <= 4 else np.float64)
+                if use_real
+                else complex_dtype
+            )
             kernel_spectrum = transform(
                 kernel.astype(kernel_dtype, copy=False), n=self.fft_length
             )
@@ -589,57 +598,42 @@ class _TemporalFilterCache:
         return output
 
 
-def auto_pixel_chunk(
-    n_pixels: int,
-    *,
-    nproc: Optional[int] = None,
-    target_chunks_per_rank: int = 8,
-    min_pixel_chunk: int = 16,
-    max_pixel_chunk: int = 128,
-) -> int:
-    """Choose the legacy design-pixel block size retained for compatibility.
-
-    Args:
-        n_pixels: Total number of design pixels.
-        nproc: MPI rank count. Defaults to `mp.count_processors()`.
-        target_chunks_per_rank: Target number of chunks per rank used by the
-            sizing heuristic.
-        min_pixel_chunk: Lower bound for the returned chunk size.
-        max_pixel_chunk: Upper bound for the returned chunk size.
-
-    Returns:
-        Positive pixel chunk size clipped to the requested bounds.
-    """
-    if n_pixels <= 0:
-        raise ValueError("n_pixels must be positive")
-    if nproc is None:
-        nproc = mp.count_processors()
-    if nproc <= 0:
-        raise ValueError("nproc must be positive")
-    if target_chunks_per_rank <= 0:
-        raise ValueError("target_chunks_per_rank must be positive")
-    if min_pixel_chunk <= 0 or max_pixel_chunk <= 0:
-        raise ValueError("pixel chunk limits must be positive")
-    if min_pixel_chunk > max_pixel_chunk:
-        raise ValueError("min_pixel_chunk must be <= max_pixel_chunk")
-
-    chunk = int(np.ceil(n_pixels / (nproc * target_chunks_per_rank)))
-    return int(np.clip(chunk, min_pixel_chunk, max_pixel_chunk))
+_Target = Union[FieldTarget, FluxTarget, EigenmodeCoefficientTarget, Near2FarTarget]
 
 
-class MultiTDAObjective:
+def _expand_band_targets(targets, bands):
+    """Flatten shared targets or per-band groups in callback order."""
+    if isinstance(targets, _Target):
+        count = (
+            1 if bands is None or isinstance(targets, Near2FarTarget) else len(bands)
+        )
+        return (targets,) * count, bands
+    targets = tuple(targets)
+    if not any(isinstance(group, (tuple, list)) for group in targets):
+        return targets, bands
+    if bands is None or len(bands) == 0 or len(targets) not in (1, len(bands)):
+        raise ValueError(
+            "Supply one shared target group or one group per wavelength band"
+        )
+    groups = targets * len(bands) if len(targets) == 1 else targets
+    observations, intervals = [], []
+    for group, band in zip(groups, bands):
+        if not isinstance(group, (tuple, list)) or not group:
+            raise ValueError("Each target group must be a nonempty list or tuple")
+        if any(isinstance(target, Near2FarTarget) for target in group):
+            raise ValueError(
+                "Near2FarTarget uses explicit frequencies. Supply it in a flat target list"
+            )
+        observations.extend(group)
+        intervals.extend([band] * len(group))
+    return tuple(observations), intervals
+
+
+class BroadbandTDAObjective:
     """Multi-band time-domain adjoint objective using temporal convolution.
 
-    The class evaluates several wavelength bands from one broadband time-domain
-    run by filtering monitor histories with bandpass kernels. Each filtered
-    band history may use a custom FoM and adjoint signal. The resulting band
-    objectives are combined by a user-provided scalarization function.
-
-    Sign convention: `evaluate` / `fom_and_grad` return
-    `(total_fom, d total_fom / d rho)` with the maximization sign, matching
-    `TDAObjective` and Meep adjoint's `OptimizationProblem`. Negate both in
-    the optimizer callback when driving a minimizer such as nlopt or
-    `scipy.optimize.minimize`.
+    A single broadband run records the target fields. A joint objective can use
+    all filtered target observations to compute one real scalar and its gradient.
     """
 
     def __init__(
@@ -648,52 +642,21 @@ class MultiTDAObjective:
         update_design: Optional[Callable[[np.ndarray], None]] = None,
         sim_factory: Optional[Callable[..., mp.Simulation]] = None,
         t_final: Optional[float] = None,
-        monitor_positions: Optional[Sequence[mp.Vector3]] = None,
-        component: Optional[int] = None,
         wavelength_bands: Optional[Sequence[Optional[tuple[float, float]]]] = None,
-        weights: Optional[Sequence[float]] = None,
         kernel_length: Optional[int] = None,
         kernel_window: Optional[str] = "hamming",
         kernel_window_params=None,
-        filter_bank: str = "independent",
+        filter_bank: str = "auto",
         transition_width: Optional[float] = None,
-        pixel_chunk="auto",
-        target_chunks_per_rank: int = 8,
-        min_pixel_chunk: int = 16,
-        max_pixel_chunk: int = 128,
-        adjoint_source_size: Optional[mp.Vector3] = None,
-        adjoint_source_amplitude: Optional[complex] = None,
         dt: Optional[float] = None,
         resolution: Optional[float] = None,
-        fom_fn: Optional[
-            Union[
-                Callable[[np.ndarray, float], float],
-                Sequence[Optional[Callable[[np.ndarray, float], float]]],
-            ]
-        ] = None,
-        adjoint_signal_fn: Optional[
-            Union[
-                Callable[[np.ndarray, float], np.ndarray],
-                Sequence[Optional[Callable[[np.ndarray, float], np.ndarray]]],
-            ]
-        ] = None,
-        scalarization_fn: Optional[Callable[[np.ndarray], object]] = None,
+        objective: Optional[Callable[[tuple, float], object]] = None,
         history_dtype=np.complex128,
         target_history_block_size: Optional[int] = None,
-        design: Optional[DesignGrid] = None,
-        designs: Optional[Sequence[DesignGrid]] = None,
+        design: Optional[Union[mp.Block, "DesignRegion"]] = None,
+        designs: Optional[Sequence[Union[mp.Block, "DesignRegion"]]] = None,
         simulation: Optional[SimulationSpec] = None,
-        targets: Optional[
-            Sequence[
-                Union[
-                    PointTarget,
-                    FieldRegionTarget,
-                    FluxTarget,
-                    EigenmodeCoefficientTarget,
-                    Near2FarTarget,
-                ]
-            ]
-        ] = None,
+        targets: Union[_Target, Sequence[_Target], Sequence[Sequence[_Target]]],
         chunk_balancer: Union[
             str,
             AdaptiveAdjointChunkBalancer,
@@ -701,7 +664,6 @@ class MultiTDAObjective:
         ] = "auto",
         sampling_interval: int = 1,
         max_frequency: Optional[float] = None,
-        reuse_simulation: bool = False,
         reconstruction_window: Optional[str] = "kaiser",
         reconstruction_window_params=None,
         reconstruction_half_width: int = 64,
@@ -716,129 +678,103 @@ class MultiTDAObjective:
                 the adjoint run. Arbitrary factories use ordinary Cartesian
                 `mp.Source` injection and do not support cylindrical gradient
                 evaluation.
-            t_final: Positive finite physical forward recording duration.
-                No filter tail is added to the FDTD run. The duration must
-                independently capture the physical response; sparse-history
-                alignment may extend it to the next stored time step.
-            monitor_positions: Point-monitor positions. The current API expects
-                one monitor position per wavelength band. For cylindrical
-                gradients, targets may lie on or near `r=0`; on-axis
-                components must satisfy modal regularity. This may override
-                `PointTarget` positions, but cannot be combined with a
-                regional, flux, or eigenmode target.
-            component: Meep field component to monitor, inject, and sample, e.g.
-                `mp.Ez` or `mp.Er`. Cylindrical gradients accept
-                `Er/Ep/Ez/Hr/Hp/Hz`. This may override `PointTarget`
-                components, but cannot be combined with a regional, flux, or
-                eigenmode target.
-            wavelength_bands: Wavelength intervals `(lambda_min, lambda_max)`.
-                Each interval defines one bandpass temporal-convolution kernel.
-                Mixed target lists require one entry per target, with `None`
-                for each `Near2FarTarget`.
-            weights: One-dimensional finite per-band amplitude weights applied
-                to monitor filtering and the matching adjoint filters. Its
-                length must match `wavelength_bands`. The
-                `power_complementary` filter bank requires unit weights;
-                express unequal objective priorities in `scalarization_fn`.
-                Near-to-far entries require weight `1.0` and have no FIR kernel.
-            kernel_length: Positive integer number of time samples in each
-                bandpass kernel.
+            t_final: Positive finite physical forward recording duration, in
+                units of a/c. No filter tail is added to the FDTD run. The
+                duration must independently capture the physical response.
+                Sparse-history alignment may extend it to the next stored time
+                step.
+            wavelength_bands: Wavelength intervals `(lambda_min, lambda_max)`,
+                in units of a. Each interval defines one bandpass
+                temporal-convolution kernel. Mixed target lists require one
+                entry per target, with `None` for each `Near2FarTarget`.
+            kernel_length: FIR length K, the positive integer number of time
+                samples in each bandpass kernel. The default is 2001.
             kernel_window: NumPy window used to taper each temporal-convolution
                 bandpass kernel. Supported values are `rectangular`/`None`,
-                `hamming`, `hann`, `blackman`, `bartlett`, and `kaiser`;
-                `none`, `boxcar`, and `hanning` are accepted aliases. This
+                `hamming`, `hann`, `blackman`, `bartlett`, and `kaiser`.
+                The names `none`, `boxcar`, and `hanning` are accepted aliases. This
                 setting applies only to `filter_bank="independent"`.
             kernel_window_params: Optional parameters for `kernel_window`.
-                Currently only `kaiser` uses this, with
+                Only `kaiser` uses this, with
                 `{"beta": value}`. This setting applies only to
                 `filter_bank="independent"`.
-            filter_bank: Temporal-filter construction. `"independent"`
-                retains the per-band windowed-sinc filters.
+            filter_bank: The default `"auto"` chooses a power-complementary bank
+                for at least two contiguous distinct bands, an odd kernel length
+                greater than one and the default window settings. Other inputs use
+                independent per-band windowed-sinc filters. `"independent"`
+                explicitly selects those filters.
                 `"power_complementary"` constructs coordinated complementary
                 target responses and fits each FIR on a shared frequency grid
                 for ordered, contiguous bands.
             transition_width: Total frequency width of each crossover in a
-                power-complementary bank. The outer tapers use the same width
-                outside the requested band union. `None` selects
-                `2 / (kernel_length * dt)`. It is not used by independent
-                filters.
-            pixel_chunk: Compatibility option that does not control gradient
-                memory. Dense forward-field derivatives are computed one time
-                row at a time.
-            target_chunks_per_rank: Legacy compatibility option used only to
-                resolve `pixel_chunk="auto"`.
-            min_pixel_chunk: Legacy lower bound for automatic pixel chunk size.
-            max_pixel_chunk: Legacy upper bound for automatic pixel chunk size.
-            adjoint_source_size: Meep source size for each adjoint monitor
-                source. With direct `SimulationSpec.make`, each default
-                zero-size Cartesian target uses its exact indexed monitor
-                transpose. Explicit nonzero Cartesian sizes use ordinary
-                `mp.Source` injection. Cylindrical gradients require zero
-                size. This may override `PointTarget` sizes, but cannot be
-                combined with a regional, flux, or eigenmode target.
-            adjoint_source_amplitude: Logical source amplitude for each
-                adjoint monitor source. Gradient evaluation requires `1.0`;
-                finite-source density normalization is applied internally.
-                Other finite values are accepted only for value-only
-                evaluation. This may override
-                `PointTarget` amplitudes, but cannot be combined with a
-                regional, flux, or eigenmode target.
-            dt: Optional legacy expected time step. The created simulation's
-                `fields.dt` is authoritative; when supplied, `dt` must
-                match it. It is used only as a fallback for simulation doubles
-                that do not expose `fields.dt`.
+                power-complementary bank, in units of c/a. The outer tapers use
+                the same width outside the requested band union. `None` selects
+                `2 / (kernel_length * dt)`. If that width does not fit with
+                `filter_bank="auto"`, half the smallest band width, DC clearance,
+                or Nyquist clearance is used. If the FIR design grid then cannot
+                resolve a band, an error asks for a larger `kernel_length`.
+                Independent filters reject this setting.
+            dt: Optional expected time step. The created simulation's
+                `fields.dt` is authoritative. When supplied, `dt` must
+                match it.
             resolution: Meep resolution used with the simulation's Courant
                 factor to infer a fallback time step when `dt` is omitted and
                 the created simulation does not expose `fields.dt`.
-            fom_fn: Optional scalar objective applied independently to each
-                filtered band history as `fom_fn(filtered_history, dt)`.
-                Supply one callable for all bands or one optional callable per
-                band. A per-band `None` selects that target's default FoM.
-                Each callable must use autograd-compatible operations when the
-                matching `adjoint_signal_fn` is omitted.
-            adjoint_signal_fn: Optional manual continuous-time bilinear
-                covector provider applied independently to each band. For
-                filtered history `u` and returned `q`, the convention is
-                `delta FoM = dt * Re(sum(q * delta u))`. Supply one callable
-                for all bands or one optional callable per band. Every supplied
-                callback requires a matching `fom_fn` and its output must match
-                the filtered history shape.
-            scalarization_fn: Function that maps band FoMs to a scalar FoM.
-                An autograd-compatible function may return the scalar directly;
-                its band coefficients are differentiated automatically.
-                Existing `(total_fom, band_coeffs)` and
-                `(total_fom, band_coeffs, info)` returns provide manual
-                derivatives and optional diagnostics.
+            objective: Optional function `objective(observations, dt)` returning one
+                scalar. A complex scalar contributes its real part to the value
+                and gradient. A nonzero imaginary part triggers one warning.
+                A multi-component field target contributes a tuple of arrays in
+                component order.
+                Each temporal observation is computed from the N recorded monitor
+                samples after full convolution with a K-sample FIR kernel. Field
+                targets with only electric or only magnetic components have
+                N + K - 1 time samples. Flux, eigenmode-coefficient, and mixed
+                E/H field targets center H onto the E time grid and have
+                N + K - 2.
+                Use autograd.numpy for differentiable operations. By default
+                the built-in target objectives are summed.
             history_dtype: Real or complex floating dtype requested for
                 temporary field histories. Its real counterpart is used
-                automatically when Meep initializes real forward fields;
-                complex forward fields require a complex dtype.
+                automatically when Meep initializes real forward fields.
+                Complex forward fields require a complex dtype.
             target_history_block_size: Optional positive spatial-column block
-                size for the MPI-distributed built-in target-history path.
-                This opt-in path applies only to direct Cartesian
-                `SimulationSpec` runs whose targets are either all
-                `FieldRegionTarget` or all `FluxTarget` and whose band
-                callbacks are all `None`. Uniquely supported monitor channels
-                are stored only on their supporting rank; chunk-boundary and
-                mixed-owner flux channels are replicated. Custom callbacks and
-                all other target combinations retain the legacy full-history
-                path.
-            design: Optional `DesignGrid` bundle. It is required for gradient
-                evaluation and supplies the native design-grid sampling, update,
-                and material factor.
+                size for the MPI-distributed built-in target-history path. The
+                path applies only to direct `SimulationSpec` runs of Cartesian
+                simulations without symmetries, with the default objective and
+                only single-component regional targets or only flux targets.
+                Each rank then stores its local monitor channels. Chunk-boundary
+                channels and mixed-owner flux channels are replicated. Other
+                temporal-target configurations ignore the setting and store full
+                monitor-channel histories, except that direct `SimulationSpec`
+                runs whose temporal targets are all eigenmode-coefficient
+                targets store two E/H projection histories per target.
+                `last_target_history_mode` reports `"distributed"` or
+                `"full_history"`. Near-to-far-only target lists reject the
+                setting.
+            design: A Meep `Block` or adjoint `DesignRegion` backed by a
+                `MaterialGrid`. It supplies the default weight update and is
+                required for a single-region gradient.
+            designs: Independent design regions, in the order of the concatenated
+                design vector. Supply either design or designs.
             simulation: Optional `SimulationSpec` bundle. When supplied, it
                 fills `sim_factory` and `resolution` unless those are
-                explicitly supplied. Its direct `make` path enables exact
-                indexed injection independently for zero-size Cartesian
-                targets. It is required for cylindrical gradients and supplies
+                explicitly supplied. The built-in `make` reuses the forward
+                simulation for the adjoint when all geometry materials are
+                Meep `Medium` or `MaterialGrid` objects. Custom factories create
+                separate simulations. Near-to-far gradients use the built-in
+                builder's fixed forward mesh, including spatial material functions.
+                The direct `make` path uses exact indexed injection for
+                field samples. It is required for cylindrical gradients and supplies
                 the one forward angular mode `m` shared by all wavelength
                 bands.
-            targets: Optional sequence containing one `PointTarget`,
-                `FieldRegionTarget`, `FluxTarget`, or
-                `EigenmodeCoefficientTarget` per wavelength band.
+            targets: One temporal target shared by all wavelength bands, or
+                a sequence assigning one target to each band. Use `(ports,)`
+                to observe one group of ports in every band or supply a group
+                per band. Each target defines its positions and field components.
+                Callback entries follow band order, then target order.
                 `Near2FarTarget` entries may be interleaved. Their callbacks
-                receive `(points, frequencies, 6)` complex far fields. Callback
-                lists and scalarization inputs follow the full target order.
+                receive complex fields shaped `(points, frequencies, components)`
+                in the requested order, with all six components by default.
                 Regional target histories use time as the first axis and the
                 configured `sample_shape` as the remaining axes. Flux
                 targets expose a real signed-power history with one fewer time
@@ -854,80 +790,81 @@ class MultiTDAObjective:
                 `AdaptiveAdjointChunkBalancer` supplies custom settings.
                 Mirrors and near-to-far targets disable automatic balancing
                 and reject explicit adaptive balancing.
-                Ordinary forward sources are protected automatically.
-                Workload calibration uses three to eight gradient evaluations
-                and freezes the best measured layout after the critical-rank
-                work converges.
-                Exact indexed targets do not constrain chunk boundaries.
-                `source_boundary_mode="finite"` selects ordinary finite
-                Cartesian sources for eligible `PointTarget` entries and is
-                incompatible with exact regional, flux, and eigenmode targets.
-            sampling_interval: Dimensionless number of Meep time steps between
-                stored design-grid forward-field samples. Point monitors,
+                Calibration uses three to eight gradient evaluations and retains
+                the best measured layout.
+            sampling_interval: Sampling stride M, the number of Meep time steps
+                between stored design-grid forward-field samples. Point monitors,
                 temporal filters, and adjoint gradient accumulation remain
                 full rate.
                 Values above one may extend the forward run by less than one
                 sparse interval to align its closing sample.
-            max_frequency: Optional maximum relevant frequency `f_max` used
-                to choose `sampling_interval` from the Nyquist criterion.
-                It must cover the highest wavelength-band frequency and every
-                near-to-far frequency. Also include the source, objective,
-                adjoint response, and any safety margin. This does not verify
-                the remaining band-limit or temporal-boundary assumptions.
-                Cannot be combined with `sampling_interval > 1`.
-            reuse_simulation: Reuse the initialized forward `Simulation` for
-                the adjoint run. This requires `simulation=SimulationSpec(...)`
-                and should only be enabled when the simulation state can be
-                safely restarted, such as for time-invariant media. Cylindrical
-                reuse changes the mode from `m` to `-m` before the adjoint
-                run. Near-to-far targets always reuse the forward simulation,
-                including when `reuse_simulation=False`.
+            max_frequency: Upper frequency bound (c/a) covering significant
+                design-region field content. It must cover the highest band
+                frequency and every near-to-far target frequency. Sets the stride
+                by the Nyquist criterion and cannot be combined with
+                `sampling_interval > 1`.
             reconstruction_window: Window applied to the finite sinc used to
                 reconstruct sparse forward fields. Supported values are
                 `rectangular`/`None`, `hamming`, `hann`, `blackman`,
-                `bartlett`, and `kaiser`; `none`, `boxcar`, and `hanning` are
+                `bartlett`, and `kaiser`. The names `none`, `boxcar`, and `hanning` are
                 accepted aliases.
             reconstruction_window_params: Optional reconstruction-window
-                parameters. Only `kaiser` accepts `{"beta": value}`;
-                its default beta is 6.
-            reconstruction_half_width: Number of sparse samples on each side
-                of the finite sinc support. Default is 64.
+                parameters. Only `kaiser` accepts `{"beta": value}`. The default beta is 6.
+            reconstruction_half_width: Reconstruction half-width L, the number of
+                sparse samples on each side of the reconstructed time step.
+                Default is 64.
         """
+        if objective is not None and not callable(objective):
+            raise TypeError("objective must be callable")
+        self.objective = objective
+        self._warned_complex_objective = False
+        self._warned_pml_target = False
         self._near2far_objective = None
         self._near2far_targets = ()
-        if targets is not None:
-            targets = tuple(targets)
-        if targets and all(isinstance(target, Near2FarTarget) for target in targets):
+        if wavelength_bands is not None:
+            wavelength_bands = tuple(wavelength_bands)
+            if not wavelength_bands:
+                raise ValueError("wavelength_bands must not be empty")
+        targets, wavelength_bands = _expand_band_targets(targets, wavelength_bands)
+        if not targets:
+            raise ValueError("targets must not be empty")
+        simulation = _spec_for_factory(simulation, sim_factory)
+        region_simulation = (
+            simulation
+            if simulation is not None
+            else getattr(sim_factory, "__self__", None)
+        )
+        resolved = {}
+        for target in targets:
+            if id(target) not in resolved:
+                resolved[id(target)] = _resolve_target_region(
+                    target, region_simulation, resolution
+                )
+        targets = tuple(resolved[id(target)] for target in targets)
+        if all(isinstance(target, Near2FarTarget) for target in targets):
             if any(
                 value is not None
                 for value in (
                     wavelength_bands,
-                    weights,
                     kernel_length,
                     transition_width,
                     kernel_window_params,
                     target_history_block_size,
                 )
-            ) or (filter_bank != "independent" or kernel_window != "hamming"):
+            ) or (
+                filter_bank not in ("auto", "independent") or kernel_window != "hamming"
+            ):
                 raise ValueError(
-                    "Near2FarTarget uses discrete frequencies, not PC-FIR "
-                    "wavelength_bands, weights, kernel settings, or temporal history settings"
+                    "Near2FarTarget-only objectives use discrete frequencies. "
+                    "The options wavelength_bands, FIR filter settings, and "
+                    "target_history_block_size do not apply"
                 )
             from .tda_objective import TDAObjective
 
-            fns = _normalize_band_callbacks(fom_fn, len(targets), "fom_fn")
-            signals = _normalize_band_callbacks(
-                adjoint_signal_fn, len(targets), "adjoint_signal_fn"
-            )
-            _validate_band_callback_pairs(fns, signals)
             core = TDAObjective(
                 update_design=update_design,
                 sim_factory=sim_factory,
                 t_final=t_final,
-                monitor_position=monitor_positions,
-                component=component,
-                adjoint_source_size=adjoint_source_size,
-                adjoint_source_amplitude=adjoint_source_amplitude,
                 design=design,
                 designs=designs,
                 simulation=simulation,
@@ -938,36 +875,29 @@ class MultiTDAObjective:
                 chunk_balancer=chunk_balancer,
                 sampling_interval=sampling_interval,
                 max_frequency=max_frequency,
-                reuse_simulation=reuse_simulation,
                 reconstruction_window=reconstruction_window,
                 reconstruction_window_params=reconstruction_window_params,
                 reconstruction_half_width=reconstruction_half_width,
             )
             self._near2far_objective = core
             self.targets = targets
+            self.target_spatial_weights = (None,) * len(targets)
+            self._design = core._design
             self.design, self.designs = core.design, core.designs
             self.gradient_components = core.gradient_components
             self.chunk_balancer = core.chunk_balancer
-            self.reuse_simulation = core.reuse_simulation
             self._simulation_spec = simulation
             self.update_design = core.update_design
             self._explicit_dt = None if dt is None else float(dt)
             for name in _NEAR2FAR_SAMPLING_ATTRIBUTES:
                 setattr(self, name, getattr(core, name))
-            self.fom_fn, self.adjoint_signal_fn = fom_fn, adjoint_signal_fn
-            self.scalarization_fn = scalarization_fn or self._weighted_sum_scalarization
             self.last_far_fields = None
-            self.last_band_objectives = self.last_band_losses = (
-                self.last_band_coeffs
-            ) = None
-            self.last_scalarization_info = self.last_smooth_min = (
-                self.last_total_fom
-            ) = None
+            self.last_total_fom = None
             self.last_sampling_interval = None
             self.last_actual_time = None
             return
 
-        if targets and any(isinstance(target, Near2FarTarget) for target in targets):
+        if any(isinstance(target, Near2FarTarget) for target in targets):
             self.targets = targets
             self._near2far_indices = tuple(
                 i
@@ -981,8 +911,7 @@ class MultiTDAObjective:
             )
             self._near2far_targets = tuple(targets[i] for i in self._near2far_indices)
             if not isinstance(simulation, SimulationSpec) or (
-                sim_factory is not None
-                and getattr(sim_factory, "__self__", None) is not simulation
+                sim_factory is not None and sim_factory != simulation.make
             ):
                 raise ValueError(
                     "Near2FarTarget requires direct simulation=SimulationSpec(...)"
@@ -1001,47 +930,26 @@ class MultiTDAObjective:
                 raise ValueError(
                     "mixed wavelength_bands must match targets with None for Near2FarTarget"
                 )
-            if weights is None or len(weights) != len(targets):
-                raise ValueError("mixed weights must match targets")
-            if any(weights[i] != 1 for i in self._near2far_indices):
-                raise ValueError(
-                    "Near2FarTarget requires unit filter weights; use scalarization_fn"
-                )
-            if any(
-                value is not None
-                for value in (
-                    monitor_positions,
-                    component,
-                    adjoint_source_size,
-                    adjoint_source_amplitude,
-                )
-            ):
-                raise ValueError(
-                    "mixed near-to-far targets cannot use legacy target arguments"
-                )
             wavelength_bands = [wavelength_bands[i] for i in self._temporal_indices]
-            weights = [weights[i] for i in self._temporal_indices]
             targets = tuple(targets[i] for i in self._temporal_indices)
             self.last_far_fields = None
             self.last_actual_time = None
 
         uses_simulation_spec = simulation is not None and (
-            sim_factory is None or getattr(sim_factory, "__self__", None) is simulation
+            sim_factory is None or sim_factory == simulation.make
         )
         uses_concrete_simulation_spec = uses_simulation_spec and isinstance(
             simulation,
             SimulationSpec,
         )
-        resolved_designs = _resolve_designs(design, designs)
+        resolved_designs = _resolve_designs(design, designs, simulation, sim_factory)
         design = (
             _DesignCollection(resolved_designs)
             if len(resolved_designs) > 1
             else next(iter(resolved_designs), None)
         )
-        if design is not None:
-            update_design = (
-                update_design if update_design is not None else design.update_weights
-            )
+        if design is not None and update_design is None:
+            update_design = design.update_weights
         if simulation is not None:
             sim_factory = sim_factory if sim_factory is not None else simulation.make
             resolution = resolution if resolution is not None else simulation.resolution
@@ -1057,222 +965,82 @@ class MultiTDAObjective:
         has_coordinate_system_metadata = simulation is not None or design is not None
         if wavelength_bands is not None:
             wavelength_bands = _validate_wavelength_bands(wavelength_bands)
-        has_regional_targets = False
-        has_flux_targets = False
-        has_eigenmode_targets = False
-        target_positions = None
-        target_sample_shapes = None
-        target_spatial_weights = None
-        target_is_regional = None
-        target_is_flux = None
-        target_is_eigenmode = None
-        if targets is not None:
-            targets = tuple(targets)
-            if not targets:
-                raise ValueError("targets must not be empty")
-            if wavelength_bands is not None and len(targets) != len(wavelength_bands):
+            if len(targets) != len(wavelength_bands):
                 raise ValueError("targets must match the number of wavelength bands")
-            if any(
-                not isinstance(
-                    target,
-                    (
-                        PointTarget,
-                        FieldRegionTarget,
-                        FluxTarget,
-                        EigenmodeCoefficientTarget,
-                    ),
-                )
-                for target in targets
-            ):
-                raise TypeError(
-                    "targets must contain PointTarget, FieldRegionTarget, "
-                    "FluxTarget, or EigenmodeCoefficientTarget"
-                )
-            has_regional_targets = any(
-                isinstance(target, FieldRegionTarget) for target in targets
+        if any(
+            not isinstance(
+                target, (FieldTarget, FluxTarget, EigenmodeCoefficientTarget)
             )
-            has_flux_targets = any(isinstance(target, FluxTarget) for target in targets)
-            has_eigenmode_targets = any(
-                isinstance(target, EigenmodeCoefficientTarget) for target in targets
+            for target in targets
+        ):
+            raise TypeError(
+                "targets must contain FieldTarget, FluxTarget, or EigenmodeCoefficientTarget"
             )
-            has_exact_surface_targets = has_flux_targets or has_eigenmode_targets
-            if has_regional_targets or has_exact_surface_targets:
-                conflicting = [
-                    name
-                    for name, value in (
-                        ("monitor_positions", monitor_positions),
-                        ("component", component),
-                        ("adjoint_source_size", adjoint_source_size),
-                        (
-                            "adjoint_source_amplitude",
-                            adjoint_source_amplitude,
-                        ),
-                    )
-                    if value is not None
-                ]
-                if conflicting:
-                    raise ValueError(
-                        "exact regional, flux, and eigenmode targets cannot "
-                        "be combined "
-                        "with legacy "
-                        "target arguments: " + ", ".join(conflicting)
-                    )
-            point_positions = (
-                (
-                    tuple(monitor_positions)
-                    if monitor_positions is not None
-                    else tuple(target.position for target in targets)
-                )
-                if not (has_regional_targets or has_exact_surface_targets)
+        target_is_regional = tuple(
+            isinstance(target, FieldTarget) and not target.is_point
+            for target in targets
+        )
+        target_is_flux = tuple(isinstance(target, FluxTarget) for target in targets)
+        target_is_eigenmode = tuple(
+            isinstance(target, EigenmodeCoefficientTarget) for target in targets
+        )
+        has_regional_targets = any(target_is_regional)
+        has_flux_targets = any(target_is_flux)
+        has_eigenmode_targets = any(target_is_eigenmode)
+        target_positions = tuple(
+            (
+                (target.positions,)
+                if isinstance(target, FieldTarget) and target.is_point
+                else target.positions
+            )
+            for target in targets
+        )
+        target_sample_shapes = tuple(
+            target.sample_shape if regional else ()
+            for target, regional in zip(targets, target_is_regional)
+        )
+        target_normals = tuple(
+            (
+                target.normal
+                if isinstance(target, (FluxTarget, EigenmodeCoefficientTarget))
                 else None
             )
-            if point_positions is not None and len(point_positions) != len(targets):
-                raise ValueError("monitor_positions must match the number of targets")
-            target_positions = tuple(
-                (
-                    target.positions
-                    if isinstance(
-                        target,
-                        (
-                            FieldRegionTarget,
-                            FluxTarget,
-                            EigenmodeCoefficientTarget,
-                        ),
+            for target in targets
+        )
+        target_spatial_weights = tuple(
+            (
+                (1.0,)
+                if isinstance(target, FieldTarget) and target.is_point
+                else target.spatial_weights
+            )
+            for target in targets
+        )
+        if is_cylindrical:
+            for target in targets:
+                if isinstance(target, (FluxTarget, EigenmodeCoefficientTarget)):
+                    _validate_cylindrical_surface(
+                        target.positions, target.normal, target.spatial_weights
                     )
-                    else (
-                        (
-                            point_positions[target_index]
-                            if point_positions is not None
-                            else target.position
-                        ),
-                    )
-                )
-                for target_index, target in enumerate(targets)
-            )
-            target_sample_shapes = tuple(
-                (target.sample_shape if isinstance(target, FieldRegionTarget) else ())
-                for target in targets
-            )
-            target_is_regional = tuple(
-                isinstance(target, FieldRegionTarget) for target in targets
-            )
-            target_is_flux = tuple(isinstance(target, FluxTarget) for target in targets)
-            target_is_eigenmode = tuple(
-                isinstance(target, EigenmodeCoefficientTarget) for target in targets
-            )
-            target_normals = tuple(
-                (
-                    target.normal
-                    if isinstance(
-                        target,
-                        (FluxTarget, EigenmodeCoefficientTarget),
-                    )
-                    else None
-                )
-                for target in targets
-            )
-            target_spatial_weights = tuple(
-                np.asarray(
-                    (
-                        target.spatial_weights
-                        if isinstance(
-                            target,
-                            (
-                                FieldRegionTarget,
-                                FluxTarget,
-                                EigenmodeCoefficientTarget,
-                            ),
-                        )
-                        else (1.0,)
-                    ),
-                    dtype=float,
-                )
-                for target in targets
-            )
-            if is_cylindrical:
-                for target in targets:
-                    if isinstance(
-                        target,
-                        (FluxTarget, EigenmodeCoefficientTarget),
-                    ):
-                        _validate_cylindrical_surface(
-                            target.positions,
-                            target.normal,
-                            target.spatial_weights,
-                        )
-            monitor_positions = [
-                positions[0] if len(positions) == 1 else positions
-                for positions in target_positions
-            ]
-            target_components = tuple(
-                (
-                    None
-                    if isinstance(
-                        target,
-                        (FluxTarget, EigenmodeCoefficientTarget),
-                    )
-                    else (component if component is not None else target.component)
-                )
-                for target in targets
-            )
-            adjoint_source_sizes = tuple(
-                (
-                    adjoint_source_size
-                    if adjoint_source_size is not None
-                    else (
-                        (
-                            target.adjoint_source_size
-                            if target.adjoint_source_size is not None
-                            else mp.Vector3()
-                        )
-                        if isinstance(target, PointTarget)
-                        else mp.Vector3()
-                    )
-                )
-                for target in targets
-            )
-            adjoint_source_amplitudes = tuple(
-                complex(
-                    adjoint_source_amplitude
-                    if adjoint_source_amplitude is not None
-                    else (
-                        target.adjoint_source_amplitude
-                        if not isinstance(
-                            target,
-                            (FluxTarget, EigenmodeCoefficientTarget),
-                        )
-                        else 1.0
-                    )
-                )
-                for target in targets
-            )
-        else:
-            target_components = None
-            adjoint_source_sizes = None
-            adjoint_source_amplitudes = None
-
+        target_components = tuple(
+            target.component if isinstance(target, FieldTarget) else None
+            for target in targets
+        )
         missing = [
             name
             for name, value in (
-                ("update_design", update_design),
                 ("sim_factory", sim_factory),
                 ("t_final", t_final),
-                ("monitor_positions", monitor_positions),
-                (
-                    "component",
-                    component if target_components is None else target_components,
-                ),
                 ("wavelength_bands", wavelength_bands),
-                ("weights", weights),
-                ("kernel_length", kernel_length),
             )
             if value is None
         ]
         if missing:
             raise ValueError(
-                "MultiTDAObjective missing required inputs: " + ", ".join(missing)
+                "BroadbandTDAObjective missing required inputs: " + ", ".join(missing)
             )
         t_final = _positive_finite_float(t_final, "t_final")
+        if kernel_length is None:
+            kernel_length = _DEFAULT_KERNEL_LENGTH
         if (
             isinstance(kernel_length, (bool, np.bool_))
             or not isinstance(kernel_length, (int, np.integer))
@@ -1281,11 +1049,12 @@ class MultiTDAObjective:
             raise ValueError("kernel_length must be a positive integer")
         kernel_length = int(kernel_length)
         if not isinstance(filter_bank, str) or filter_bank not in (
+            "auto",
             "independent",
             "power_complementary",
         ):
             raise ValueError(
-                "filter_bank must be 'independent' or 'power_complementary'"
+                "filter_bank must be 'auto', 'independent', or 'power_complementary'"
             )
         if transition_width is not None:
             if isinstance(transition_width, (bool, np.bool_)):
@@ -1294,15 +1063,38 @@ class MultiTDAObjective:
                 transition_width,
                 "transition_width",
             )
+        self._filter_bands = tuple(dict.fromkeys(wavelength_bands))
+        self._automatic_filter_bank = filter_bank == "auto"
+        if self._automatic_filter_bank:
+            ordered = tuple(sorted(self._filter_bands))
+            if (
+                len(ordered) >= 2
+                and kernel_length > 1
+                and kernel_length % 2
+                and kernel_window == "hamming"
+                and not kernel_window_params
+                and _bands_are_contiguous(ordered)
+            ):
+                self._filter_bands = ordered
+                filter_bank = "power_complementary"
+            else:
+                filter_bank = "independent"
         if filter_bank == "independent" and transition_width is not None:
             raise ValueError(
                 "transition_width requires filter_bank='power_complementary'"
             )
         if filter_bank == "power_complementary":
-            _validate_power_complementary_bands(wavelength_bands)
+            if len(self._filter_bands) < 2:
+                raise ValueError(
+                    "power_complementary filter_bank requires at least two bands"
+                )
+            if not _bands_are_contiguous(self._filter_bands):
+                raise ValueError(
+                    "power_complementary wavelength bands must be ordered and contiguous"
+                )
             if kernel_length % 2 == 0:
                 raise ValueError(
-                    "power_complementary filter_bank requires an odd " "kernel_length"
+                    "power_complementary filter_bank requires an odd kernel_length"
                 )
             if kernel_window not in (None, "hamming") or kernel_window_params:
                 raise ValueError(
@@ -1310,20 +1102,6 @@ class MultiTDAObjective:
                     "the power_complementary filter_bank"
                 )
         wavelength_bands = list(wavelength_bands)
-        normalized_fom_fns = _normalize_band_callbacks(
-            fom_fn,
-            len(self.targets) if self._near2far_targets else len(wavelength_bands),
-            "fom_fn",
-        )
-        normalized_adjoint_signal_fns = _normalize_band_callbacks(
-            adjoint_signal_fn,
-            len(self.targets) if self._near2far_targets else len(wavelength_bands),
-            "adjoint_signal_fn",
-        )
-        _validate_band_callback_pairs(
-            normalized_fom_fns,
-            normalized_adjoint_signal_fns,
-        )
         if (
             isinstance(sampling_interval, (bool, np.bool_))
             or not isinstance(sampling_interval, (int, np.integer))
@@ -1381,11 +1159,6 @@ class MultiTDAObjective:
             reconstruction_window_params,
             reconstruction_half_width,
         )
-        if not isinstance(reuse_simulation, (bool, np.bool_)):
-            raise ValueError("reuse_simulation must be a boolean")
-        reuse_simulation = bool(reuse_simulation)
-        if reuse_simulation and not uses_simulation_spec:
-            raise ValueError("reuse_simulation=True requires SimulationSpec.make")
         if isinstance(chunk_balancer, str):
             if chunk_balancer != "auto":
                 raise ValueError(
@@ -1406,19 +1179,13 @@ class MultiTDAObjective:
             )
         if chunk_balancer is not None and not uses_simulation_spec:
             raise ValueError("adaptive chunk balancing requires SimulationSpec.make")
-        if (
-            (has_flux_targets or has_eigenmode_targets)
-            and chunk_balancer is not None
-            and getattr(chunk_balancer, "source_boundary_mode", "auto") == "finite"
-        ):
-            raise ValueError(
-                "FluxTarget and EigenmodeCoefficientTarget require exact "
-                "indexed adjoint sources and cannot "
-                "use source_boundary_mode='finite'"
-            )
 
         self.update_design = update_design
         self.sim_factory = sim_factory
+        self._run_spec = copy(simulation) if chunk_balancer is not None else simulation
+        self._run_factory = (
+            self._run_spec.make if chunk_balancer is not None else sim_factory
+        )
         self.t_final = t_final
         self._explicit_dt = None if dt is None else float(dt)
         self.resolution = resolution
@@ -1437,33 +1204,11 @@ class MultiTDAObjective:
         self.filter_bank = filter_bank
         self.transition_width = transition_width
         self.wavelength_bands = wavelength_bands
-        self.monitor_positions = list(monitor_positions)
-        if targets is not None and len(targets) != len(self.wavelength_bands):
-            raise ValueError("targets must match the number of wavelength bands")
-        if target_components is None:
-            target_components = (component,) * len(self.monitor_positions)
-            source_size = (
-                adjoint_source_size if adjoint_source_size is not None else mp.Vector3()
-            )
-            adjoint_source_sizes = (source_size,) * len(self.monitor_positions)
-            source_amplitude = (
-                1.0 if adjoint_source_amplitude is None else adjoint_source_amplitude
-            )
-            adjoint_source_amplitudes = (complex(source_amplitude),) * len(
-                self.monitor_positions
-            )
-            target_positions = tuple((position,) for position in self.monitor_positions)
-            target_sample_shapes = tuple(() for _ in self.monitor_positions)
-            target_spatial_weights = tuple(
-                np.ones(1, dtype=float) for _ in self.monitor_positions
-            )
-            target_is_regional = tuple(False for _ in self.monitor_positions)
-            target_is_flux = tuple(False for _ in self.monitor_positions)
-            target_is_eigenmode = tuple(False for _ in self.monitor_positions)
-            target_normals = tuple(None for _ in self.monitor_positions)
+        self.monitor_positions = [
+            positions[0] if len(positions) == 1 else positions
+            for positions in target_positions
+        ]
         self.target_components = tuple(target_components)
-        self.adjoint_source_sizes = tuple(adjoint_source_sizes)
-        self.adjoint_source_amplitudes = tuple(adjoint_source_amplitudes)
         self._has_regional_targets = has_regional_targets
         self._has_flux_targets = has_flux_targets
         self._has_eigenmode_targets = has_eigenmode_targets
@@ -1477,21 +1222,14 @@ class MultiTDAObjective:
                 self._eigenmode_target_mask,
             )
         )
-        self._eigenmode_targets = tuple(
-            (target if isinstance(target, EigenmodeCoefficientTarget) else None)
-            for target in (
-                targets
-                if targets is not None
-                else (None,) * len(self.monitor_positions)
-            )
-        )
+        self._temporal_targets = targets
         self._reference_mode_fields = tuple(None for _ in self.monitor_positions)
         self.target_normals = tuple(target_normals)
         self.target_positions = tuple(
             tuple(positions) for positions in target_positions
         )
         self.target_sample_shapes = tuple(target_sample_shapes)
-        self.target_spatial_weights = tuple(
+        self._temporal_spatial_weights = tuple(
             np.asarray(spatial_weights, dtype=float).reshape(weight_shape)
             for spatial_weights, weight_shape in zip(
                 target_spatial_weights,
@@ -1515,8 +1253,18 @@ class MultiTDAObjective:
                 ),
             )
         )
-        self.design = design
-        self.designs = resolved_designs
+        if self._near2far_targets:
+            by_target = dict(
+                zip(self._temporal_indices, self._temporal_spatial_weights)
+            )
+            self.target_spatial_weights = tuple(
+                by_target.get(i) for i in range(len(self.targets))
+            )
+        else:
+            self.target_spatial_weights = self._temporal_spatial_weights
+        self._design = design
+        self.designs = tuple(item.region for item in resolved_designs)
+        self.design = self.designs[0] if len(self.designs) == 1 else None
         self._simulation_spec = simulation
         self._configured_simulation_m = (
             int(simulation.m) if uses_simulation_spec else None
@@ -1524,52 +1272,14 @@ class MultiTDAObjective:
         self._is_cylindrical = is_cylindrical
         self._has_coordinate_system_metadata = has_coordinate_system_metadata
         self._inferred_is_cylindrical = None
-        self._configure_target_channel_layout()
+        self._configure_target_channel_layout(
+            coordinates_known=has_coordinate_system_metadata
+        )
         self.component = (
             self.target_components[0] if len(set(self.target_components)) == 1 else None
         )
-        source_size_keys = {
-            (source_size.x, source_size.y, source_size.z)
-            for source_size in self.adjoint_source_sizes
-        }
-        self.adjoint_source_size = (
-            self.adjoint_source_sizes[0] if len(source_size_keys) == 1 else None
-        )
-        self.adjoint_source_amplitude = (
-            self.adjoint_source_amplitudes[0]
-            if len(set(self.adjoint_source_amplitudes)) == 1
-            else None
-        )
-        self.weights = np.asarray(weights, dtype=float)
-        if self.weights.ndim != 1:
-            raise ValueError("weights must be a one-dimensional sequence")
-        if not np.all(np.isfinite(self.weights)):
-            raise ValueError("weights must contain only finite values")
-        if filter_bank == "power_complementary" and not np.array_equal(
-            self.weights,
-            np.ones_like(self.weights),
-        ):
-            raise ValueError(
-                "power_complementary filter_bank requires unit filter "
-                "weights; apply objective weights in scalarization_fn"
-            )
         self.kernel_window = kernel_window
         self.kernel_window_params = dict(kernel_window_params or {})
-        design_variable_count = int(np.prod(design.shape)) if design is not None else 1
-        self.pixel_chunk = self._resolve_pixel_chunk(
-            pixel_chunk,
-            design_variable_count=design_variable_count,
-            target_chunks_per_rank=target_chunks_per_rank,
-            min_pixel_chunk=min_pixel_chunk,
-            max_pixel_chunk=max_pixel_chunk,
-        )
-        self.fom_fn = fom_fn
-        self.adjoint_signal_fn = adjoint_signal_fn
-        self.scalarization_fn = (
-            scalarization_fn
-            if scalarization_fn is not None
-            else self._weighted_sum_scalarization
-        )
         self.history_dtype = history_dtype
         self.target_history_block_size = target_history_block_size
         self.chunk_balancer = chunk_balancer
@@ -1592,34 +1302,14 @@ class MultiTDAObjective:
             raise ValueError(
                 "2D flux and eigenmode target normals must lie in the x-y plane"
             )
-        if (
-            simulation is not None
-            and design is not None
-            and (bool(getattr(design, "is_cylindrical", False)) != self._is_cylindrical)
-        ):
-            raise ValueError(
-                "DesignGrid coordinate system must match SimulationSpec dimensions"
-            )
-        self.reuse_simulation = reuse_simulation
-        self._reuse_simulation_for_adjoint = (
-            self.reuse_simulation or bool(self._near2far_targets)
-        ) and uses_simulation_spec
         self.last_chunk_balance = None
         self.last_source_boundary_decision = None
-
-        if len(self.monitor_positions) != len(self.wavelength_bands):
-            raise ValueError(
-                "monitor_positions must match the number of wavelength bands"
-            )
-        if self.weights.size != len(self.wavelength_bands):
-            raise ValueError("weights must match the number of wavelength bands")
 
         self.dt = None
         self.filter_time = None
         self.run_time = None
         self.resolved_transition_width = None
         self.kernels = []
-        self.weighted_kernels = []
         if dt is not None or resolution is not None:
             self._configure_time_grid(
                 self._resolve_dt(
@@ -1628,77 +1318,64 @@ class MultiTDAObjective:
                     courant=self._fallback_courant,
                 )
             )
-        self.last_band_objectives = None
-        self.last_band_losses = None
-        self.last_band_coeffs = None
-        self.last_scalarization_info = None
-        self.last_smooth_min = None
         self.last_total_fom = None
         self.last_target_history_mode = None
         self.last_target_history_layout = None
-        non_flux_target_staggering = {
-            _is_magnetic_component(target_component)
-            for target_component, is_mixed_surface in zip(
-                self.target_components,
-                self._mixed_surface_target_mask,
-            )
-            if not is_mixed_surface
-        }
-        self._mixed_non_flux_target_time_staggering = (
-            len(non_flux_target_staggering) > 1
-        )
 
-    def _configure_target_channel_layout(self) -> None:
+    def _configure_target_channel_layout(self, *, coordinates_known=True) -> None:
         """Build raw target channels and their deduplicated monitors."""
         target_slices = []
         flat_target_positions = []
         flat_target_components = []
-        flat_adjoint_source_sizes = []
-        flat_adjoint_source_amplitudes = []
         sample_target_indices = []
         target_component_slices = []
         sample_offset = 0
         for target_index, (
             positions,
             target_component,
-            source_size,
-            source_amplitude,
-            target_normal,
             is_flux_target,
             is_eigenmode_target,
         ) in enumerate(
             zip(
                 self.target_positions,
                 self.target_components,
-                self.adjoint_source_sizes,
-                self.adjoint_source_amplitudes,
-                self.target_normals,
                 self._flux_target_mask,
                 self._eigenmode_target_mask,
             )
         ):
             component_slices = {}
             target_start = sample_offset
-            raw_components = (
-                tuple(
-                    component
-                    for pair in flux_component_pairs(
-                        target_normal,
-                        cylindrical=self._is_cylindrical,
+            if is_flux_target or is_eigenmode_target:
+                target = self._temporal_targets[target_index]
+                selected = target._selected_components
+                if is_eigenmode_target:
+                    raw_components = (
+                        selected
+                        if selected is not None and not coordinates_known
+                        else target._field_components(cylindrical=self._is_cylindrical)
                     )
-                    for component in pair[:2]
+                else:
+                    cylindrical = self._is_cylindrical
+                    if not coordinates_known and selected is not None:
+                        # The factory's runtime coordinates resolve ambiguous Ez and Hz.
+                        cylindrical = any(
+                            c in (mp.Er, mp.Ep, mp.Hr, mp.Hp) for c in selected
+                        )
+                    raw_components = tuple(
+                        c
+                        for pair in target._component_pairs(cylindrical=cylindrical)
+                        for c in pair[:2]
+                    )
+            else:
+                raw_components = (
+                    target_component
+                    if isinstance(target_component, tuple)
+                    else (target_component,)
                 )
-                if is_flux_target or is_eigenmode_target
-                else (target_component,)
-            )
             for raw_component in raw_components:
                 component_start = sample_offset
                 flat_target_positions.extend(positions)
                 flat_target_components.extend([raw_component] * len(positions))
-                flat_adjoint_source_sizes.extend([source_size] * len(positions))
-                flat_adjoint_source_amplitudes.extend(
-                    [source_amplitude] * len(positions)
-                )
                 sample_target_indices.extend([target_index] * len(positions))
                 sample_offset += len(positions)
                 component_slices[raw_component] = slice(
@@ -1711,8 +1388,6 @@ class MultiTDAObjective:
         self._target_component_slices = tuple(target_component_slices)
         self._flat_target_positions = tuple(flat_target_positions)
         self._flat_target_components = tuple(flat_target_components)
-        self._flat_adjoint_source_sizes = tuple(flat_adjoint_source_sizes)
-        self._flat_adjoint_source_amplitudes = tuple(flat_adjoint_source_amplitudes)
         self._sample_target_indices = tuple(sample_target_indices)
 
         flat_to_monitor_indices = np.empty(
@@ -1722,21 +1397,15 @@ class MultiTDAObjective:
         monitor_key_to_index = {}
         monitor_target_positions = []
         monitor_target_components = []
-        monitor_adjoint_source_sizes = []
-        monitor_adjoint_source_amplitudes = []
         monitor_sample_target_indices = []
         for sample_index, (
             position,
             target_component,
-            source_size,
-            source_amplitude,
             target_index,
         ) in enumerate(
             zip(
                 self._flat_target_positions,
                 self._flat_target_components,
-                self._flat_adjoint_source_sizes,
-                self._flat_adjoint_source_amplitudes,
                 self._sample_target_indices,
             )
         ):
@@ -1747,17 +1416,15 @@ class MultiTDAObjective:
                     float(position.y),
                     float(position.z),
                 )
-            elif self._regional_target_mask[target_index]:
+            elif self._regional_target_mask[target_index] or isinstance(
+                self.target_components[target_index], tuple
+            ):
                 key = (
-                    "regional",
+                    "regional" if self._regional_target_mask[target_index] else "point",
                     int(target_component),
                     float(position.x),
                     float(position.y),
                     float(position.z),
-                    float(source_size.x),
-                    float(source_size.y),
-                    float(source_size.z),
-                    complex(source_amplitude),
                 )
             else:
                 key = ("logical", sample_index)
@@ -1767,8 +1434,6 @@ class MultiTDAObjective:
                 monitor_key_to_index[key] = monitor_index
                 monitor_target_positions.append(position)
                 monitor_target_components.append(target_component)
-                monitor_adjoint_source_sizes.append(source_size)
-                monitor_adjoint_source_amplitudes.append(source_amplitude)
                 monitor_sample_target_indices.append(target_index)
             flat_to_monitor_indices[sample_index] = monitor_index
         self._flat_to_monitor_indices = flat_to_monitor_indices
@@ -1778,21 +1443,31 @@ class MultiTDAObjective:
         )
         self._monitor_target_positions = tuple(monitor_target_positions)
         self._monitor_target_components = tuple(monitor_target_components)
-        self._monitor_adjoint_source_sizes = tuple(monitor_adjoint_source_sizes)
-        self._monitor_adjoint_source_amplitudes = tuple(
-            monitor_adjoint_source_amplitudes
-        )
         self._monitor_sample_target_indices = tuple(monitor_sample_target_indices)
+        if self._is_cylindrical or not self._has_coordinate_system_metadata:
+            # A shared field sample is required if any target gives it nonzero weight.
+            self._monitor_has_weight = np.zeros(
+                len(monitor_target_positions), dtype=bool
+            )
+            for slices, weights in zip(
+                target_component_slices, self._temporal_spatial_weights
+            ):
+                for columns in slices.values():
+                    np.logical_or.at(
+                        self._monitor_has_weight,
+                        flat_to_monitor_indices[columns],
+                        weights.ravel() != 0.0,
+                    )
         self._uses_deduplicated_monitors = len(self._monitor_target_positions) < len(
             self._flat_target_positions
         )
 
-        if self.design is not None:
+        if self._design is not None:
             gradient_components = []
             for target_component in self._flat_target_components:
                 for gradient_component in _electric_components(
                     target_component,
-                    self.design.dimensions,
+                    self._design.dimensions,
                     cylindrical=self._is_cylindrical,
                     m=getattr(self._simulation_spec, "m", 0),
                 ):
@@ -1803,11 +1478,13 @@ class MultiTDAObjective:
             self.gradient_components = ()
 
         if (
-            self.design is not None
+            self._design is not None
             and self._simulation_spec is not None
             and (
                 self._near2far_targets
-                or _requires_all_material_components(self._simulation_spec, self.design)
+                or _requires_all_material_components(
+                    self._simulation_spec, self._design
+                )
             )
         ):
             self.gradient_components = (
@@ -1834,7 +1511,7 @@ class MultiTDAObjective:
         if self._has_coordinate_system_metadata:
             if is_cylindrical != self._is_cylindrical:
                 raise ValueError(
-                    "target coordinate system does not match the forward " "simulation"
+                    "target coordinate system does not match the forward simulation"
                 )
             return
         if (
@@ -1842,13 +1519,13 @@ class MultiTDAObjective:
             and is_cylindrical != self._inferred_is_cylindrical
         ):
             raise ValueError(
-                "target coordinate system does not match the forward " "simulation"
+                "target coordinate system does not match the forward simulation"
             )
         if is_cylindrical:
             for normal, positions, spatial_weights, is_surface in zip(
                 self.target_normals,
                 self.target_positions,
-                self.target_spatial_weights,
+                self._temporal_spatial_weights,
                 self._mixed_surface_target_mask,
             ):
                 if is_surface:
@@ -1857,27 +1534,24 @@ class MultiTDAObjective:
                         normal,
                         spatial_weights,
                     )
-        if is_cylindrical != self._is_cylindrical:
+        if self._inferred_is_cylindrical is None:
             self._is_cylindrical = is_cylindrical
             self._configure_target_channel_layout()
-        self._inferred_is_cylindrical = is_cylindrical
+            self._inferred_is_cylindrical = is_cylindrical
 
     def _configure_time_grid(self, dt: float) -> None:
         configured_dt = _positive_finite_float(dt, "dt")
         if self.filter_bank == "power_complementary":
-            transition_width = self.transition_width
-            if transition_width is None:
-                transition_width = 2.0 / (self.kernel_length * configured_dt)
-            kernels = _power_complementary_kernels(
-                self.wavelength_bands,
+            kernels, self.resolved_transition_width = _power_complementary_kernels(
+                self._filter_bands,
                 configured_dt,
                 self.kernel_length,
-                transition_width,
+                self.transition_width,
+                automatic=self._automatic_filter_bank,
             )
-            self.resolved_transition_width = transition_width
         else:
             kernels = []
-            for lam_min, lam_max in self.wavelength_bands:
+            for lam_min, lam_max in self._filter_bands:
                 f_low = 1 / lam_max
                 f_high = 1 / lam_min
                 kernels.append(
@@ -1891,14 +1565,15 @@ class MultiTDAObjective:
                     )
                 )
             self.resolved_transition_width = None
-        weighted_kernels = [
-            weight * kernel for weight, kernel in zip(self.weights, kernels)
-        ]
+        if self._filter_bands != tuple(self.wavelength_bands):
+            by_band = dict(zip(self._filter_bands, kernels))
+            # Copy shared kernels so each observation owns its array. Every kernel is
+            # rebuilt when the time grid is reconfigured, that is, when dt changes.
+            kernels = [by_band[band].copy() for band in self.wavelength_bands]
         self.dt = configured_dt
         self.filter_time = self.kernel_length * configured_dt
         self.run_time = self.t_final
         self.kernels = kernels
-        self.weighted_kernels = weighted_kernels
 
     def _resolve_sampling_interval(self, dt: float) -> int:
         if self.max_frequency is None:
@@ -1918,7 +1593,7 @@ class MultiTDAObjective:
             resolution = _positive_finite_float(resolution, "resolution")
             courant = _positive_finite_float(courant, "courant")
             return courant / resolution
-        raise ValueError("MultiTDAObjective requires dt or resolution")
+        raise ValueError("BroadbandTDAObjective requires dt or resolution")
 
     def _sync_near2far_sampling(self):
         core = self._near2far_objective
@@ -1948,92 +1623,11 @@ class MultiTDAObjective:
         )
         if resolution is None:
             raise ValueError(
-                "MultiTDAObjective requires dt, resolution, or a Simulation "
+                "BroadbandTDAObjective requires dt, resolution, or a Simulation "
                 "with a resolution attribute"
             )
         courant = float(getattr(sim, "Courant", self._fallback_courant))
         return self._resolve_dt(None, resolution, courant=courant)
-
-    def _resolve_pixel_chunk(
-        self,
-        pixel_chunk,
-        *,
-        design_variable_count: int,
-        target_chunks_per_rank: int,
-        min_pixel_chunk: int,
-        max_pixel_chunk: int,
-    ) -> int:
-        if isinstance(pixel_chunk, str):
-            if pixel_chunk != "auto":
-                raise ValueError('pixel_chunk must be a positive integer or "auto"')
-            return auto_pixel_chunk(
-                design_variable_count,
-                target_chunks_per_rank=target_chunks_per_rank,
-                min_pixel_chunk=min_pixel_chunk,
-                max_pixel_chunk=max_pixel_chunk,
-            )
-        pixel_chunk = int(pixel_chunk)
-        if pixel_chunk <= 0:
-            raise ValueError("pixel_chunk must be positive")
-        return pixel_chunk
-
-    @staticmethod
-    def _weighted_sum_scalarization(band_objectives: np.ndarray):
-        return float(np.sum(band_objectives)), np.ones_like(band_objectives)
-
-    @staticmethod
-    def _parse_scalarization_result(result, band_objectives: np.ndarray):
-        if not isinstance(result, tuple) or len(result) not in (2, 3):
-            raise ValueError(
-                "scalarization_fn must return (total_fom, band_coeffs) or (total_fom, band_coeffs, info)"
-            )
-        total_fom, band_coeffs = result[:2]
-        info = result[2] if len(result) == 3 else None
-        band_coeffs = np.asarray(band_coeffs, dtype=float)
-        if band_coeffs.shape != band_objectives.shape:
-            raise ValueError(
-                "scalarization_fn band_coeffs must match band_objectives shape"
-            )
-        return float(total_fom), band_coeffs, info
-
-    def _evaluate_scalarization(
-        self,
-        band_objectives: np.ndarray,
-        *,
-        need_gradient: bool,
-    ):
-        result = self.scalarization_fn(band_objectives)
-        if isinstance(result, tuple):
-            return self._parse_scalarization_result(result, band_objectives)
-
-        result_array = np.asarray(result)
-        if result_array.ndim != 0:
-            raise ValueError(
-                "scalarization_fn must return a scalar or "
-                "(total_fom, band_coeffs[, info])"
-            )
-        if not need_gradient:
-            return float(result_array), None, None
-
-        try:
-            differentiated_total, differentiated_coeffs = value_and_grad(
-                self.scalarization_fn
-            )(band_objectives)
-            band_coeffs = np.asarray(
-                differentiated_coeffs,
-                dtype=float,
-            )
-        except Exception as exc:
-            raise TypeError(
-                "scalarization_fn must use autograd.numpy operations when "
-                "returning a scalar for gradient evaluation; otherwise return "
-                "(total_fom, band_coeffs) with explicit derivatives"
-            ) from exc
-        if band_coeffs.shape != band_objectives.shape:
-            raise ValueError(
-                "scalarization_fn derivative must match band_objectives shape"
-            )
-        return float(differentiated_total), band_coeffs, None
 
     def _raw_target_history(
         self,
@@ -2082,6 +1676,13 @@ class MultiTDAObjective:
     ) -> np.ndarray:
         """Return one target's public history from target-local channels."""
         values = np.asarray(raw_history)
+        components = self.target_components[target_index]
+        if isinstance(components, tuple):
+            # Position varies fastest in the monitor buffer. Present each
+            # component to callbacks with the target's complete spatial shape.
+            sample_shape = self.target_sample_shapes[target_index]
+            shape = (values.shape[0], len(components), *sample_shape)
+            return np.moveaxis(values.reshape(shape), 1, -1)
         component_histories = self._target_component_histories_from_raw(
             values,
             target_index,
@@ -2096,14 +1697,15 @@ class MultiTDAObjective:
                 component_histories,
                 mode_fields,
                 self.target_normals[target_index],
-                self.target_spatial_weights[target_index],
+                self._temporal_spatial_weights[target_index],
                 cylindrical=self._is_cylindrical,
+                components=self._temporal_targets[target_index]._selected_components,
             )
         if self._flux_target_mask[target_index]:
             return power_history(
                 component_histories,
                 self.target_normals[target_index],
-                self.target_spatial_weights[target_index],
+                self._temporal_spatial_weights[target_index],
                 cylindrical=self._is_cylindrical,
             )
 
@@ -2111,17 +1713,6 @@ class MultiTDAObjective:
         if not sample_shape:
             return values[:, 0]
         return values.reshape((values.shape[0],) + sample_shape)
-
-    def _target_history(
-        self,
-        flat_histories: np.ndarray,
-        target_index: int,
-    ) -> np.ndarray:
-        """Return one target's public field, flux, or modal history."""
-        return self._target_history_from_raw(
-            self._raw_target_history(flat_histories, target_index),
-            target_index,
-        )
 
     def _distributed_target_transform(
         self,
@@ -2214,68 +1805,53 @@ class MultiTDAObjective:
         evaluate_fom: bool = True,
     ):
         """Evaluate one filtered-band FoM and target-local covector."""
-        fom_fns, adjoint_signal_fns = self._resolved_band_callbacks(
-            validate_pairs=need_gradient,
-        )
-        band_fom_fn = fom_fns[band_index]
-        band_adjoint_signal_fn = adjoint_signal_fns[band_index]
-        band_history = self._target_history_from_raw(
-            filtered_raw_history,
-            band_index,
-        )
-        band_objective = None
-        if evaluate_fom:
-            if band_fom_fn is None:
-                band_objective = (
-                    np.sum(band_history) * self.dt
-                    if self._flux_target_mask[band_index]
-                    else (
-                        np.sum(np.abs(band_history) ** 2) * self.dt
-                        if self._eigenmode_target_mask[band_index]
-                        else (
-                            0.5
-                            * np.sum(
-                                np.abs(band_history) ** 2
-                                * self.target_spatial_weights[band_index]
-                            )
-                            * self.dt
-                        )
-                    )
-                )
-            else:
-                band_objective = float(band_fom_fn(band_history, self.dt))
-
-        if not need_gradient:
-            return float(band_objective), None
-
-        if band_adjoint_signal_fn is not None:
-            band_signal = np.asarray(band_adjoint_signal_fn(band_history, self.dt))
-            signal_name = "adjoint_signal_fn"
-            signal_scale = 1.0
-        elif band_fom_fn is not None:
-            band_signal = np.asarray(grad(band_fom_fn, 0)(band_history, self.dt))
-            signal_name = "fom_fn derivative"
-            signal_scale = 1.0 / self.dt
-        elif self._flux_target_mask[band_index]:
-            band_signal = np.ones_like(band_history, dtype=float)
-            signal_name = "default flux derivative"
-            signal_scale = 1.0
-        elif self._eigenmode_target_mask[band_index]:
-            band_signal = 2.0 * np.conjugate(band_history)
-            signal_name = "default eigenmode derivative"
-            signal_scale = 1.0
+        band_history = self._target_history_from_raw(filtered_raw_history, band_index)
+        components = self.target_components[band_index]
+        if isinstance(components, tuple):
+            value, covectors = _field_component_fom(
+                self,
+                band_history,
+                components,
+                self.dt,
+                None,
+                None,
+                need_gradient=need_gradient,
+                evaluate_fom=evaluate_fom,
+                spatial_weights=(
+                    self._temporal_spatial_weights[band_index]
+                    if self._regional_target_mask[band_index]
+                    else None
+                ),
+            )
+            if covectors is None:
+                return value, None
+            flat_covectors = np.moveaxis(covectors, -1, 1)
+            return value, flat_covectors.reshape(filtered_raw_history.shape)
+        value = None
+        if self._flux_target_mask[band_index]:
+            if evaluate_fom:
+                value = float(np.sum(band_history) * self.dt)
+            if need_gradient:
+                signal = np.ones_like(band_history, dtype=float)
         else:
-            band_signal = (
-                np.conjugate(band_history) * self.target_spatial_weights[band_index]
+            factor = (
+                2.0
+                if self._eigenmode_target_mask[band_index]
+                else self._temporal_spatial_weights[band_index]
             )
-            signal_name = "default field derivative"
-            signal_scale = 1.0
+            if evaluate_fom:
+                value = float(
+                    0.5 * self.dt * np.sum(factor * np.abs(band_history) ** 2)
+                )
+            if need_gradient:
+                signal = factor * np.conjugate(band_history)
+        if not need_gradient:
+            return value, None
+        return value, self._target_history_pullback(
+            filtered_raw_history, band_index, signal
+        )
 
-        if band_signal.shape != band_history.shape:
-            raise ValueError(
-                f"{signal_name} must match each filtered band history shape"
-            )
-        band_signal = signal_scale * band_signal
+    def _target_history_pullback(self, filtered_raw_history, band_index, band_signal):
         if self._flux_target_mask[band_index]:
             component_covectors = power_history_pullback(
                 self._target_component_histories_from_raw(
@@ -2283,7 +1859,7 @@ class MultiTDAObjective:
                     band_index,
                 ),
                 self.target_normals[band_index],
-                self.target_spatial_weights[band_index],
+                self._temporal_spatial_weights[band_index],
                 band_signal,
                 cylindrical=self._is_cylindrical,
             )
@@ -2295,9 +1871,10 @@ class MultiTDAObjective:
                 ),
                 self._reference_mode_fields[band_index],
                 self.target_normals[band_index],
-                self.target_spatial_weights[band_index],
+                self._temporal_spatial_weights[band_index],
                 band_signal,
                 cylindrical=self._is_cylindrical,
+                components=self._temporal_targets[band_index]._selected_components,
             )
         else:
             component_covectors = None
@@ -2331,9 +1908,77 @@ class MultiTDAObjective:
                 band_signal.shape[0],
                 -1,
             )
-        return (
-            None if band_objective is None else float(band_objective)
-        ), filtered_adjoint
+        return filtered_adjoint
+
+    def _joint_filtered_histories(self, monitor_history, modal):
+        if modal:
+            return [
+                temporal_convolve_signal(
+                    monitor_history[:, 2 * i : 2 * i + 2], kernel, self.dt
+                )
+                for i, kernel in enumerate(self.kernels)
+            ]
+        if self._uses_deduplicated_monitors:
+            cache = _TemporalFilterCache(
+                monitor_history[:, mp.my_rank() :: mp.count_processors()],
+                self.kernel_length,
+            )
+            return [
+                self._filter_deduplicated_channels(cache, i)
+                for i in range(len(self._target_slices))
+            ]
+        filtered = self._distributed_filter_monitor_signals(monitor_history)
+        return [filtered[:, s] for s in self._target_slices]
+
+    def _joint_observation_pullbacks(
+        self, filtered, modal, far_observations, need_gradient
+    ):
+        """Differentiate the joint objective and its target transformations."""
+        bands = []
+        for i, raw in enumerate(filtered):
+            if modal:
+                bands.append(_coefficient_history_from_overlaps(raw))
+            else:
+                history = self._target_history_from_raw(raw, i)
+                components = self.target_components[i]
+                if isinstance(components, tuple):
+                    history = _component_fields(history, components)
+                bands.append(history)
+        if self._near2far_targets:
+            ordered = [None] * len(self.targets)
+            for i, band in zip(self._temporal_indices, bands):
+                ordered[i] = band
+            for i, observation in zip(self._near2far_indices, far_observations):
+                ordered[i] = observation
+            bands = ordered
+        value, covectors = _objective_value_and_grad(
+            self, self.objective, tuple(bands), self.dt, need_gradient=need_gradient
+        )
+        if self._near2far_targets and not np.isfinite(value):
+            raise ValueError("mixed near-to-far objective must be finite")
+        if not need_gradient:
+            return value, None, None
+        near_covectors = None
+        if self._near2far_targets:
+            near_covectors = tuple(covectors[i] for i in self._near2far_indices)
+            covectors = tuple(covectors[i] for i in self._temporal_indices)
+        signals = []
+        for i, (raw, covector) in enumerate(zip(filtered, covectors)):
+            # Temporal source construction uses a dt-weighted pairing.
+            if modal:
+                signal = _coefficient_overlap_pullback(covector / self.dt, len(raw))
+            elif isinstance(self.target_components[i], tuple):
+                components = self.target_components[i]
+                shape = (len(raw), *self.target_sample_shapes[i], len(components))
+                fields = _component_field_pullback(
+                    tuple(d / self.dt for d in covector), shape, components
+                )
+                signal = np.moveaxis(fields, -1, 1).reshape(raw.shape)
+            else:
+                signal = self._target_history_pullback(raw, i, covector / self.dt)
+            signals.append(signal)
+        packed = np.stack(signals, axis=1) if modal else np.concatenate(signals, axis=1)
+        return value, packed, near_covectors
 
     def _eigenmode_fom_values_and_overlap_covectors(
         self,
@@ -2346,55 +1991,29 @@ class MultiTDAObjective:
         band_count = len(self.wavelength_bands)
         if overlap_history.ndim != 2 or overlap_history.shape[1] != 2 * band_count:
             raise ValueError(
-                "eigenmode overlap history must have shape " "(n_time, 2 * n_bands)"
+                "eigenmode overlap history must have shape (n_time, 2 * n_bands)"
             )
         overlaps_by_band = overlap_history.reshape(
             overlap_history.shape[0],
             band_count,
             2,
         )
-        fom_fns, adjoint_signal_fns = self._resolved_band_callbacks(
-            validate_pairs=need_gradient,
-        )
         band_objectives = []
         overlap_covectors = []
         for band_index in range(band_count):
             filtered_overlaps = temporal_convolve_signal(
                 overlaps_by_band[:, band_index, :],
-                self.weighted_kernels[band_index],
+                self.kernels[band_index],
                 self.dt,
             )
             band_history = _coefficient_history_from_overlaps(filtered_overlaps)
-            band_fom_fn = fom_fns[band_index]
-            band_adjoint_signal_fn = adjoint_signal_fns[band_index]
-            band_objective = (
-                np.sum(np.abs(band_history) ** 2) * self.dt
-                if band_fom_fn is None
-                else float(band_fom_fn(band_history, self.dt))
-            )
-            band_objectives.append(float(band_objective))
+            band_objectives.append(float(np.sum(np.abs(band_history) ** 2) * self.dt))
             if not need_gradient:
                 continue
 
-            if band_adjoint_signal_fn is not None:
-                band_signal = np.asarray(band_adjoint_signal_fn(band_history, self.dt))
-                signal_name = "adjoint_signal_fn"
-                signal_scale = 1.0
-            elif band_fom_fn is not None:
-                band_signal = np.asarray(grad(band_fom_fn, 0)(band_history, self.dt))
-                signal_name = "fom_fn derivative"
-                signal_scale = 1.0 / self.dt
-            else:
-                band_signal = 2.0 * np.conjugate(band_history)
-                signal_name = "default eigenmode derivative"
-                signal_scale = 1.0
-            if band_signal.shape != band_history.shape:
-                raise ValueError(
-                    f"{signal_name} must match each filtered band history shape"
-                )
             overlap_covectors.append(
                 _coefficient_overlap_pullback(
-                    signal_scale * band_signal,
+                    2.0 * np.conjugate(band_history),
                     filtered_overlaps.shape[0],
                 )
             )
@@ -2405,7 +2024,6 @@ class MultiTDAObjective:
     def _filter_transpose_eigenmode_overlap_covectors(
         self,
         filtered_overlap_covectors: np.ndarray,
-        band_coeffs: np.ndarray,
     ) -> np.ndarray:
         """Pull modal covectors back through each band's temporal filter."""
         values = np.asarray(filtered_overlap_covectors)
@@ -2419,10 +2037,8 @@ class MultiTDAObjective:
             [
                 np.conjugate(
                     temporal_convolve_signal_transpose(
-                        np.conjugate(
-                            values[:, band_index, :] * band_coeffs[band_index]
-                        ),
-                        self.weighted_kernels[band_index],
+                        np.conjugate(values[:, band_index, :]),
+                        self.kernels[band_index],
                         self.dt,
                     )
                 )
@@ -2439,7 +2055,6 @@ class MultiTDAObjective:
         monitor_times: np.ndarray,
         actual_time: float,
         dt: float,
-        effective_source_amplitudes,
     ) -> list:
         """Expand modal covectors into batched exact indexed sources."""
         values = np.asarray(overlap_covectors)
@@ -2447,7 +2062,7 @@ class MultiTDAObjective:
         band_count = len(self.wavelength_bands)
         if values.shape != (times.size, band_count, 2):
             raise ValueError(
-                "eigenmode overlap covectors must have shape " "(n_time, n_bands, 2)"
+                "eigenmode overlap covectors must have shape (n_time, n_bands, 2)"
             )
         if (
             len(overlap_monitors) != band_count
@@ -2457,10 +2072,6 @@ class MultiTDAObjective:
 
         # Yee electric updates sample current halfway through each step.
         t_array = float(actual_time) + 0.5 * dt - times[::-1]
-        source_amplitudes = np.asarray(
-            effective_source_amplitudes,
-            dtype=np.complex128,
-        )
         sources = []
         for band_index, (overlap_monitor, indexed_stencils) in enumerate(
             zip(overlap_monitors, indexed_stencils_by_band)
@@ -2488,110 +2099,28 @@ class MultiTDAObjective:
                 component,
                 projection_weights,
             ) in overlap_monitor.component_weights.items():
-                component_slice = self._target_component_slices[band_index][component]
-                flat_indices = np.arange(
-                    component_slice.start,
-                    component_slice.stop,
-                    dtype=np.intp,
-                )
-                monitor_indices = self._flat_to_monitor_indices[flat_indices]
-                point_amplitudes = (
-                    projection_weights * source_amplitudes[monitor_indices]
-                )
-                channel = 1 if _is_magnetic_component(component) else 0
-                if not np.any(point_amplitudes != 0.0):
+                channel = 1 if mp.is_magnetic(component) else 0
+                if not np.any(projection_weights != 0.0):
                     continue
                 sources.extend(
                     _adjoint_indexed_profile_sources(
                         time_sources[channel],
-                        point_amplitudes,
+                        projection_weights,
                         indexed_stencils[component],
                     )
                 )
         return sources
 
-    def _resolved_target_callbacks(self, *, validate_pairs: bool):
-        band_count = (
-            len(self.targets) if self._near2far_targets else len(self.wavelength_bands)
-        )
-        fom_fns = _normalize_band_callbacks(
-            self.fom_fn,
-            band_count,
-            "fom_fn",
-        )
-        adjoint_signal_fns = _normalize_band_callbacks(
-            self.adjoint_signal_fn,
-            band_count,
-            "adjoint_signal_fn",
-        )
-        if validate_pairs:
-            _validate_band_callback_pairs(fom_fns, adjoint_signal_fns)
-        return fom_fns, adjoint_signal_fns
-
-    def _resolved_band_callbacks(self, *, validate_pairs: bool):
-        fns, signals = self._resolved_target_callbacks(validate_pairs=validate_pairs)
-        if self._near2far_targets:
-            return (
-                tuple(fns[i] for i in self._temporal_indices),
-                tuple(signals[i] for i in self._temporal_indices),
-            )
-        return fns, signals
-
-    def _validate_runtime_band_callbacks(self, *, validate_pairs: bool):
-        callback_error = None
-        fom_fns = None
-        adjoint_signal_fns = None
-        try:
-            fom_fns, adjoint_signal_fns = self._resolved_target_callbacks(
-                validate_pairs=validate_pairs,
-            )
-        except Exception as exc:
-            callback_error = exc
-
-        nproc = mp.count_processors()
-        if nproc > 1:
-            failed_ranks = int(mp.sum_to_all(int(callback_error is not None)))
-            if failed_ranks:
-                if callback_error is not None:
-                    raise callback_error
-                raise RuntimeError(
-                    "fom_fn or adjoint_signal_fn validation failed on another "
-                    "active Meep rank"
-                )
-            for name, callbacks in (
-                ("fom_fn", fom_fns),
-                ("adjoint_signal_fn", adjoint_signal_fns),
-            ):
-                for callback in callbacks:
-                    configured_ranks = int(mp.sum_to_all(int(callback is not None)))
-                    if configured_ranks not in (0, nproc):
-                        raise RuntimeError(
-                            f"{name} must be configured consistently for "
-                            "each band on every active Meep rank"
-                        )
-        elif callback_error is not None:
-            raise callback_error
-        return fom_fns, adjoint_signal_fns
-
     def _uses_distributed_builtin_target_history(self) -> bool:
         """Return whether this evaluation is eligible for the opt-in path."""
-        if (
-            self.target_history_block_size is None
-            or not self._uses_concrete_simulation_spec
-            or bool(getattr(self._simulation_spec, "symmetries", ()))
-            or self._is_cylindrical
-            or not (all(self._regional_target_mask) or all(self._flux_target_mask))
-        ):
-            return False
-        fom_fns, adjoint_signal_fns = self._resolved_band_callbacks(
-            validate_pairs=False,
-        )
-        return all(
-            callback is None
-            for callback in (
-                *fom_fns,
-                *adjoint_signal_fns,
-            )
+        return (
+            self.target_history_block_size is not None
+            and self.objective is None
+            and self._uses_concrete_simulation_spec
+            and not getattr(self._simulation_spec, "symmetries", ())
+            and not self._is_cylindrical
+            and (all(self._regional_target_mask) or all(self._flux_target_mask))
+            and not any(isinstance(c, tuple) for c in self.target_components)
         )
 
     def _close_distributed_flux_ownership(self, owners) -> None:
@@ -2732,7 +2261,7 @@ class MultiTDAObjective:
         layout["allocated_history_bytes"] = (
             row_count * layout["stored_channels"] * layout["history_itemsize"]
         )
-        layout["legacy_history_bytes"] = (
+        layout["full_history_bytes"] = (
             row_count * channel_count * layout["history_itemsize"]
         )
         self.last_target_history_layout = {
@@ -2877,7 +2406,7 @@ class MultiTDAObjective:
                 ) == mp.my_rank()
                 stored &= ~replicated | assigned
             positions = np.flatnonzero(stored)
-            weights = self.target_spatial_weights[target_index].reshape(-1)
+            weights = self._temporal_spatial_weights[target_index].reshape(-1)
             for first in range(
                 0,
                 positions.size,
@@ -2894,7 +2423,7 @@ class MultiTDAObjective:
                             layout,
                             indices[block],
                         ),
-                        self.weighted_kernels[target_index],
+                        self.kernels[target_index],
                         self.dt,
                     )
                     for component, indices in component_indices.items()
@@ -2913,10 +2442,7 @@ class MultiTDAObjective:
             if error is not None:
                 raise error
             return
-        status = FastFieldGrid.reduce_real_inplace(
-            np.asarray([[error is not None]], dtype=float)
-        )
-        if bool(status[0, 0]):
+        if mp.or_to_all(error is not None):
             if error is not None:
                 raise error
             raise RuntimeError(
@@ -2945,7 +2471,6 @@ class MultiTDAObjective:
                                 filtered,
                                 self.target_normals[target_index],
                                 weights,
-                                cylindrical=False,
                             )
                         ).real
                         * self.dt
@@ -3008,7 +2533,6 @@ class MultiTDAObjective:
     def _distributed_builtin_adjoint_histories(
         self,
         layout,
-        band_coeffs: np.ndarray,
     ):
         """Blockwise pull built-in covectors back to compact raw histories."""
         adjoint_histories = None
@@ -3036,7 +2560,6 @@ class MultiTDAObjective:
                             next(iter(filtered.values())).shape[0] - 1,
                             dtype=float,
                         ),
-                        cylindrical=False,
                     )
                 else:
                     component = next(iter(filtered))
@@ -3049,8 +2572,8 @@ class MultiTDAObjective:
                 for component, filtered_covector in filtered_covectors.items():
                     raw_covector = np.conjugate(
                         temporal_convolve_signal_transpose(
-                            np.conjugate(filtered_covector * band_coeffs[target_index]),
-                            self.weighted_kernels[target_index],
+                            np.conjugate(filtered_covector),
+                            self.kernels[target_index],
                             self.dt,
                         )
                     )
@@ -3081,8 +2604,6 @@ class MultiTDAObjective:
         monitor_times: np.ndarray,
         actual_time: float,
         dt: float,
-        source_sizes,
-        source_amplitudes,
     ):
         """Synchronize compact adjoint-source construction failures."""
         result = None
@@ -3095,8 +2616,6 @@ class MultiTDAObjective:
                 monitor_times,
                 actual_time,
                 dt,
-                source_sizes,
-                source_amplitudes,
             )
         except Exception as exc:
             source_error = exc
@@ -3114,8 +2633,6 @@ class MultiTDAObjective:
         monitor_times: np.ndarray,
         actual_time: float,
         dt: float,
-        source_sizes,
-        source_amplitudes,
     ):
         """Create sources only for compact histories with local stencils."""
         active = []
@@ -3144,9 +2661,7 @@ class MultiTDAObjective:
                 [
                     (
                         -1.0
-                        if _is_magnetic_component(
-                            self._monitor_target_components[global_index]
-                        )
+                        if mp.is_magnetic(self._monitor_target_components[global_index])
                         else 1.0
                     )
                     for global_index, _, _ in active_block
@@ -3167,7 +2682,7 @@ class MultiTDAObjective:
             magnetic_columns = [
                 column
                 for column, (global_index, _, _) in enumerate(active_block)
-                if _is_magnetic_component(self._monitor_target_components[global_index])
+                if mp.is_magnetic(self._monitor_target_components[global_index])
             ]
             if t_array.size >= 4:
                 shifted_functions.update(
@@ -3196,7 +2711,7 @@ class MultiTDAObjective:
             component = self._monitor_target_components[global_index]
             source_function = (
                 shifted_functions[global_index]
-                if _is_magnetic_component(component)
+                if mp.is_magnetic(component)
                 else base_functions[global_index]
             )
             sources.extend(
@@ -3204,8 +2719,6 @@ class MultiTDAObjective:
                     mp.CustomSource(src_func=source_function),
                     component,
                     self._monitor_target_positions[global_index],
-                    source_sizes[global_index],
-                    source_amplitudes[global_index],
                     indexed_stencils[global_index],
                 )
             )
@@ -3249,7 +2762,6 @@ class MultiTDAObjective:
     def _filter_transpose_adjoint_signals(
         self,
         filtered_adjoint_signals: np.ndarray,
-        band_coeffs: np.ndarray,
     ) -> np.ndarray:
         """Pull filtered-band covectors back to the point-monitor histories."""
 
@@ -3262,8 +2774,8 @@ class MultiTDAObjective:
             # the bilinear complex-covector convention used by Meep sources.
             return np.conjugate(
                 temporal_convolve_signal_transpose(
-                    np.conjugate(band_signal * band_coeffs[band_index]),
-                    self.weighted_kernels[band_index],
+                    np.conjugate(band_signal),
+                    self.kernels[band_index],
                     self.dt,
                 )
             )
@@ -3285,7 +2797,7 @@ class MultiTDAObjective:
         error = None
         try:
             local = fft_cache.convolve(
-                self.weighted_kernels[band_index],
+                self.kernels[band_index],
                 self.dt,
                 columns=monitor_indices[owned] // nproc,
             )
@@ -3307,8 +2819,6 @@ class MultiTDAObjective:
     def _distributed_deduplicated_band_objectives(
         self,
         monitor_history: np.ndarray,
-        *,
-        fft_cache=None,
     ) -> np.ndarray:
         """Evaluate band FoMs without expanding shared monitor channels."""
         monitor_history = np.asarray(monitor_history)
@@ -3324,74 +2834,30 @@ class MultiTDAObjective:
             dtype=np.complex128,
         )
         nproc = mp.count_processors()
-        fom_fns, _ = self._resolved_band_callbacks(validate_pairs=False)
-        distribute_bands = nproc > 1 and all(
-            band_fom_fn is None for band_fom_fn in fom_fns
-        )
-        custom_callbacks = any(band_fom_fn is not None for band_fom_fn in fom_fns)
-        if custom_callbacks and fft_cache is None:
-            fft_cache = _TemporalFilterCache(
-                monitor_history[:, mp.my_rank() :: nproc], self.kernel_length
-            )
         transform_error = None
-        raw_history = None
-        filtered_raw_history = None
         try:
-            for band_index in range(
-                mp.my_rank() if distribute_bands else 0,
-                len(self._target_slices),
-                nproc if distribute_bands else 1,
-            ):
-                if custom_callbacks:
-                    filtered_raw_history = self._filter_deduplicated_channels(
-                        fft_cache, band_index
+            for band_index in range(mp.my_rank(), len(self._target_slices), nproc):
+                monitor_indices = self._target_monitor_indices[band_index]
+                filtered = temporal_convolve_signal(
+                    monitor_history[:, monitor_indices],
+                    self.kernels[band_index],
+                    self.dt,
+                )
+                band_objectives[band_index], _ = (
+                    self._band_fom_value_and_adjoint_signal(
+                        filtered, band_index, need_gradient=False
                     )
-                else:
-                    raw_history = monitor_history[
-                        :, self._target_monitor_indices[band_index]
-                    ]
-                    filtered_raw_history = temporal_convolve_signal(
-                        raw_history, self.weighted_kernels[band_index], self.dt
-                    )
-                callback_error = None
-                try:
-                    band_objectives[band_index], _ = (
-                        self._band_fom_value_and_adjoint_signal(
-                            filtered_raw_history,
-                            band_index,
-                            need_gradient=False,
-                        )
-                    )
-                except Exception as exc:
-                    callback_error = exc
-                if custom_callbacks:
-                    self._synchronize_distributed_target_error(callback_error, "callback")
-                elif callback_error is not None:
-                    raise callback_error
+                )
+                del filtered
         except Exception as exc:
             transform_error = exc
-        raw_history = None
-        filtered_raw_history = None
         if nproc > 1:
-            if distribute_bands:
-                reduction = np.zeros(
-                    (1, band_objectives.size + 1),
-                    dtype=np.complex128,
-                )
-                reduction[0, :-1] = band_objectives
-                reduction[0, -1] = transform_error is not None
-                reduction = FastFieldGrid.reduce(reduction)[0]
-                band_objectives = reduction[:-1]
-                transform_failed = bool(reduction[-1].real)
-            else:
-                transform_failed = bool(
-                    FastFieldGrid.reduce(
-                        np.asarray(
-                            [[transform_error is not None]],
-                            dtype=np.complex128,
-                        )
-                    )[0, 0].real
-                )
+            reduction = np.zeros((1, band_objectives.size + 1), dtype=np.complex128)
+            reduction[0, :-1] = band_objectives
+            reduction[0, -1] = transform_error is not None
+            reduction = FastFieldGrid.reduce(reduction)[0]
+            band_objectives = reduction[:-1]
+            transform_failed = bool(reduction[-1].real)
         else:
             transform_failed = transform_error is not None
         if transform_failed:
@@ -3403,9 +2869,6 @@ class MultiTDAObjective:
     def _distributed_deduplicated_adjoint_signals(
         self,
         monitor_history: np.ndarray,
-        band_coeffs: np.ndarray,
-        *,
-        fft_cache=None,
     ) -> np.ndarray:
         """Pull band covectors back and sum them on shared channels."""
         monitor_history = np.asarray(monitor_history)
@@ -3416,76 +2879,37 @@ class MultiTDAObjective:
                 "(n_time, n_monitor_channels)"
             )
 
-        local = np.zeros_like(monitor_history)
-        nproc = mp.count_processors()
-        fom_fns, _ = self._resolved_band_callbacks(validate_pairs=False)
-        distribute_bands = nproc > 1 and all(
-            band_fom_fn is None for band_fom_fn in fom_fns
+        local = np.zeros(
+            monitor_history.shape,
+            dtype=np.result_type(monitor_history.dtype, np.float64),
         )
-        custom_callbacks = any(band_fom_fn is not None for band_fom_fn in fom_fns)
-        if custom_callbacks and fft_cache is None:
-            fft_cache = _TemporalFilterCache(
-                monitor_history[:, mp.my_rank() :: nproc], self.kernel_length
-            )
+        nproc = mp.count_processors()
         transform_error = None
-        raw_history = None
-        filtered_raw_history = None
-        filtered_adjoint = None
-        raw_adjoint = None
         try:
-            for band_index in range(
-                mp.my_rank() if distribute_bands else 0,
-                len(self._target_slices),
-                nproc if distribute_bands else 1,
-            ):
+            for band_index in range(mp.my_rank(), len(self._target_slices), nproc):
                 monitor_indices = self._target_monitor_indices[band_index]
-                if custom_callbacks:
-                    filtered_raw_history = self._filter_deduplicated_channels(
-                        fft_cache, band_index
+                kernel = self.kernels[band_index]
+                filtered = temporal_convolve_signal(
+                    monitor_history[:, monitor_indices], kernel, self.dt
+                )
+                _, signal = self._band_fom_value_and_adjoint_signal(
+                    filtered, band_index, need_gradient=True, evaluate_fom=False
+                )
+                raw_adjoint = np.conjugate(
+                    temporal_convolve_signal_transpose(
+                        np.conjugate(signal), kernel, self.dt
                     )
-                else:
-                    raw_history = monitor_history[:, monitor_indices]
-                    filtered_raw_history = temporal_convolve_signal(
-                        raw_history, self.weighted_kernels[band_index], self.dt
+                )
+                result_dtype = np.result_type(local.dtype, raw_adjoint.dtype)
+                if result_dtype != local.dtype:
+                    local = local.astype(result_dtype)
+                for monitor_index in np.unique(monitor_indices):
+                    local[:, monitor_index] += np.sum(
+                        raw_adjoint[:, monitor_indices == monitor_index], axis=1
                     )
-                callback_error = None
-                try:
-                    _, filtered_adjoint = self._band_fom_value_and_adjoint_signal(
-                        filtered_raw_history,
-                        band_index,
-                        need_gradient=True,
-                        evaluate_fom=False,
-                    )
-                    if custom_callbacks:
-                        owned = monitor_indices % nproc == mp.my_rank()
-                        monitor_indices = monitor_indices[owned]
-                        filtered_adjoint = filtered_adjoint[:, owned]
-                    raw_adjoint = np.conjugate(
-                        temporal_convolve_signal_transpose(
-                            np.conjugate(filtered_adjoint * band_coeffs[band_index]),
-                            self.weighted_kernels[band_index],
-                            self.dt,
-                        )
-                    )
-                    result_dtype = np.result_type(local.dtype, raw_adjoint.dtype)
-                    if result_dtype != local.dtype:
-                        local = local.astype(result_dtype)
-                    for monitor_index in np.unique(monitor_indices):
-                        local[:, monitor_index] += np.sum(
-                            raw_adjoint[:, monitor_indices == monitor_index], axis=1
-                        )
-                except Exception as exc:
-                    callback_error = exc
-                if custom_callbacks:
-                    self._synchronize_distributed_target_error(callback_error, "pullback")
-                elif callback_error is not None:
-                    raise callback_error
+                del filtered, signal, raw_adjoint
         except Exception as exc:
             transform_error = exc
-        raw_history = None
-        filtered_raw_history = None
-        filtered_adjoint = None
-        raw_adjoint = None
         if nproc > 1:
             status = FastFieldGrid.reduce(
                 np.asarray(
@@ -3504,7 +2928,7 @@ class MultiTDAObjective:
             raise RuntimeError("band adjoint evaluation failed on another MPI rank")
         if requires_complex and not np.iscomplexobj(local):
             local = local.astype(np.complex128)
-        if distribute_bands or (custom_callbacks and nproc > 1):
+        if nproc > 1:
             local = (
                 FastFieldGrid.reduce_inplace(local)
                 if np.iscomplexobj(local)
@@ -3513,79 +2937,8 @@ class MultiTDAObjective:
         return local
 
     def _make_history_memmap(self, shape, *, dtype=None):
-        tmp = tempfile.NamedTemporaryFile(
-            prefix="tama_history_", suffix=".dat", delete=False
-        )
-        path = tmp.name
-        tmp.close()
-        return (
-            np.memmap(
-                path,
-                dtype=self.history_dtype if dtype is None else dtype,
-                mode="w+",
-                shape=shape,
-            ),
-            path,
-        )
-
-    def _history_values_to_grid(self, values, history_indices, grid_shape):
-        grid = np.zeros(grid_shape, dtype=self.history_dtype)
-        grid_flat = grid.reshape(-1)
-        grid_flat[history_indices] = values
-        return grid
-
-    @staticmethod
-    def _distributed_band_transform(signals: np.ndarray, transform) -> np.ndarray:
-        """Evaluate independent signal columns across MPI ranks."""
-        n_time, n_bands = signals.shape
-        nproc = mp.count_processors()
-        if nproc <= 1:
-            return np.column_stack(
-                [transform(band_index) for band_index in range(n_bands)]
-            )
-
-        requires_complex = bool(
-            np.iscomplexobj(signals) and np.any(signals.imag != 0.0)
-        )
-        local = np.zeros(
-            (n_time, n_bands),
-            dtype=np.complex128 if requires_complex else np.float64,
-        )
-        transform_error = None
-        try:
-            for band_index in range(mp.my_rank(), n_bands, nproc):
-                transformed = np.asarray(transform(band_index))
-                transformed_is_complex = bool(
-                    np.iscomplexobj(transformed) and np.any(transformed.imag != 0.0)
-                )
-                if transformed_is_complex and not requires_complex:
-                    local = local.astype(np.complex128)
-                    requires_complex = True
-                local[:, band_index] = (
-                    transformed
-                    if requires_complex or not np.iscomplexobj(transformed)
-                    else transformed.real
-                )
-        except Exception as exc:
-            transform_error = exc
-        status = FastFieldGrid.reduce(
-            np.asarray(
-                [[transform_error is not None, requires_complex]],
-                dtype=np.complex128,
-            )
-        )[0]
-        transform_failed = bool(status[0].real)
-        requires_complex = bool(status[1].real)
-        if transform_failed:
-            if transform_error is not None:
-                raise transform_error
-            raise RuntimeError("band transform failed on another active Meep rank")
-        if requires_complex and not np.iscomplexobj(local):
-            local = local.astype(np.complex128)
-        return (
-            FastFieldGrid.reduce_inplace(local)
-            if requires_complex
-            else FastFieldGrid.reduce_real_inplace(local)
+        return _make_history_memmap(
+            shape, self.history_dtype if dtype is None else dtype
         )
 
     def __call__(
@@ -3606,11 +2959,11 @@ class MultiTDAObjective:
         """
         return self.evaluate(x, need_gradient=need_gradient)
 
-    def fom(self, x: np.ndarray) -> float:
+    def fom(self, x: Optional[np.ndarray] = None) -> float:
         """Evaluate only the scalar value returned by `evaluate`.
 
         Args:
-            x: Flat design vector.
+            x: Flat design vector. Omit for a fixed geometry with no design update.
 
         Returns:
             Scalar total FoM from the value-only path.
@@ -3625,23 +2978,31 @@ class MultiTDAObjective:
             x: Flat design vector.
 
         Returns:
-            `(value, gradient)` using the maximization convention
-            `value=total_fom` and `gradient=d(value)/d(x)`.
+            `(value, gradient)`. The flat real gradient is with respect to
+            the MaterialGrid weights. If `update_design` maps `x` to those weights,
+            apply the map's transposed Jacobian to obtain the gradient with
+            respect to `x`.
         """
-        return self.evaluate(x, need_gradient=True)
+        return self.evaluate(x)
 
     def _forward_sources_for_evaluation(self):
+        if self.chunk_balancer is not None:
+            _refresh_layout_spec(
+                self._simulation_spec,
+                self._run_spec,
+                calibrated=self.last_source_boundary_decision is not None,
+            )
         if self.chunk_balancer is None or not self._uses_concrete_simulation_spec:
             return ()
         return tuple(self._simulation_spec.resolve_sources())
 
     def _make_forward_simulation(self, forward_sources=()):
         if self.chunk_balancer is None or not self._uses_concrete_simulation_spec:
-            sim = self.sim_factory()
+            sim = self._run_factory()
         else:
-            sim = self._simulation_spec.make(forward_sources)
+            sim = self._run_spec.make(forward_sources)
         try:
-            _prepare_native_material(sim, self.design)
+            _prepare_native_material(sim, self._design)
         except BaseException:
             sim.reset_meep()
             raise
@@ -3661,8 +3022,8 @@ class MultiTDAObjective:
 
         Returns:
             `(total_fom, gradient)`. `gradient` is a flat real array with
-            the same number of entries as `x` when `need_gradient=True`;
-            otherwise it is `None`.
+            the same number of entries as `x` when `need_gradient=True`.
+            Otherwise it is `None`.
         """
         if self.chunk_balancer is not None and getattr(
             self._simulation_spec, "symmetries", ()
@@ -3672,19 +3033,19 @@ class MultiTDAObjective:
             )
         if self._near2far_targets and self.chunk_balancer is not None:
             raise ValueError("Near2FarTarget does not support adaptive chunk balancing")
+        nproc = mp.count_processors()
+        if nproc > 1 and mp.sum_to_all(int(self.objective is not None)) not in (
+            0,
+            nproc,
+        ):
+            raise RuntimeError(
+                "objective must be configured consistently on every active Meep rank"
+            )
         if self._near2far_objective is not None:
             from .near2far import evaluate_near2far
 
-            if need_gradient and self.design is None:
-                raise ValueError("gradient evaluation requires a DesignGrid")
-            callbacks = _normalize_band_callbacks(
-                self.fom_fn, len(self.targets), "fom_fn"
-            )
-            signals = _normalize_band_callbacks(
-                self.adjoint_signal_fn, len(self.targets), "adjoint_signal_fn"
-            )
-            if need_gradient:
-                _validate_band_callback_pairs(callbacks, signals)
+            if need_gradient and self._design is None:
+                raise ValueError("gradient evaluation requires a design region")
             core = self._sync_near2far_sampling()
             core.update_design = self.update_design
             result = evaluate_near2far(
@@ -3692,17 +3053,10 @@ class MultiTDAObjective:
                 x,
                 need_gradient,
                 targets=self.targets,
-                fom_fns=callbacks,
-                adjoint_signal_fns=signals,
-                scalarize=self._evaluate_scalarization,
+                joint_objective=self.objective,
             )
             for name in (
                 "last_far_fields",
-                "last_band_objectives",
-                "last_band_losses",
-                "last_band_coeffs",
-                "last_scalarization_info",
-                "last_smooth_min",
                 "last_total_fom",
                 "last_sampling_interval",
                 "last_actual_time",
@@ -3710,9 +3064,9 @@ class MultiTDAObjective:
                 setattr(self, name, getattr(core, name))
             return result
 
-        if need_gradient and self.design is None:
+        if need_gradient and self._design is None:
             raise ValueError(
-                "MultiTDAObjective gradient evaluation requires design=DesignGrid(...)"
+                "BroadbandTDAObjective gradient evaluation requires a design region"
             )
         if (
             need_gradient
@@ -3721,28 +3075,8 @@ class MultiTDAObjective:
         ):
             raise ValueError(
                 "SimulationSpec.m must not change after "
-                "MultiTDAObjective construction"
+                "BroadbandTDAObjective construction"
             )
-        if need_gradient:
-            _validate_logical_adjoint_source_amplitudes(
-                amplitude
-                for amplitude, is_mixed_surface in zip(
-                    self.adjoint_source_amplitudes,
-                    self._mixed_surface_target_mask,
-                )
-                if not is_mixed_surface
-            )
-        if (
-            need_gradient
-            and self._mixed_non_flux_target_time_staggering
-            and not self._near2far_targets
-        ):
-            raise ValueError(
-                "MultiTDAObjective gradients cannot mix electric and magnetic "
-                "components across PointTarget and FieldRegionTarget entries "
-                "in one adjoint run"
-            )
-        self._validate_runtime_band_callbacks(validate_pairs=need_gradient)
         if (
             need_gradient
             and (
@@ -3762,7 +3096,7 @@ class MultiTDAObjective:
                 else (
                     "FluxTarget"
                     if (self._has_flux_targets and not self._has_regional_targets)
-                    else "FieldRegionTarget"
+                    else "regional FieldTarget"
                 )
             )
             raise ValueError(
@@ -3770,72 +3104,27 @@ class MultiTDAObjective:
                 "simulation=SimulationSpec(...)"
             )
         forward_sources = self._forward_sources_for_evaluation()
-        self.update_design(x)
-        effective_adjoint_source_sizes = self._monitor_adjoint_source_sizes
-        effective_adjoint_source_amplitudes = self._monitor_adjoint_source_amplitudes
-        indexed_source_mask = tuple(
-            bool(
-                self._uses_simulation_spec
-                and (
-                    self._regional_target_mask[target_index]
-                    or self._flux_target_mask[target_index]
-                    or self._eigenmode_target_mask[target_index]
-                    or self._is_cylindrical
-                    or (
-                        _is_zero_source_size(source_size)
-                        and getattr(
-                            self.chunk_balancer,
-                            "source_boundary_mode",
-                            "auto",
-                        )
-                        != "finite"
-                    )
-                )
+        _apply_design_update(self.update_design, x)
+        restart_forward = need_gradient and _can_restart_forward(
+            self._simulation_spec,
+            self.sim_factory,
+            near2far=bool(self._near2far_targets),
+        )
+        if need_gradient and self._near2far_targets and not restart_forward:
+            raise ValueError(
+                "Near2FarTarget gradients require a restart-safe SimulationSpec"
             )
-            for source_size, target_index in zip(
-                self._monitor_adjoint_source_sizes,
-                self._monitor_sample_target_indices,
-            )
+        indexed_source_mask = (self._uses_simulation_spec,) * len(
+            self._monitor_target_positions
         )
         if self.chunk_balancer is not None:
-            source_settings = (
-                {
-                    "adjoint_source_size": self.adjoint_source_size,
-                    "adjoint_source_amplitude": self.adjoint_source_amplitude,
-                }
-                if (
-                    len(self._monitor_target_positions) == len(self.target_components)
-                    and self.adjoint_source_size is not None
-                    and self.adjoint_source_amplitude is not None
+            self.last_source_boundary_decision = (
+                self.chunk_balancer.prepare_initial_layout(
+                    self._run_spec,
+                    adjoint_source_positions=self._monitor_target_positions,
+                    indexed_source_mask=indexed_source_mask,
+                    forward_sources=forward_sources,
                 )
-                else {
-                    "adjoint_source_sizes": (self._monitor_adjoint_source_sizes),
-                    "adjoint_source_amplitudes": (
-                        self._monitor_adjoint_source_amplitudes
-                    ),
-                }
-            )
-            source_boundary_decision = self.chunk_balancer.prepare_initial_layout(
-                self._simulation_spec,
-                adjoint_source_positions=self._monitor_target_positions,
-                indexed_source_mask=indexed_source_mask,
-                forward_sources=forward_sources,
-                **source_settings,
-            )
-            self.last_source_boundary_decision = source_boundary_decision
-            effective_adjoint_source_sizes = source_boundary_decision.source_sizes
-            effective_adjoint_source_amplitudes = (
-                source_boundary_decision.source_amplitudes
-            )
-        if any(
-            indexed and not _is_zero_source_size(source_size)
-            for indexed, source_size in zip(
-                indexed_source_mask,
-                effective_adjoint_source_sizes,
-            )
-        ):
-            raise RuntimeError(
-                "indexed adjoint target acquired a nonzero effective source size"
             )
 
         native_history = None
@@ -3847,7 +3136,7 @@ class MultiTDAObjective:
         adjoint_indexed_stencils = None
         distributed_history_layout = None
         distributed_history_active = False
-        self.last_target_history_mode = "legacy"
+        self.last_target_history_mode = "full_history"
         self.last_target_history_layout = None
         streaming_eigenmode_overlap = bool(
             self._uses_simulation_spec
@@ -3866,11 +3155,14 @@ class MultiTDAObjective:
             )
             balance_wall_start = time.perf_counter() if balance_enabled else None
             sim_fwd = self._make_forward_simulation(forward_sources)
+            far_observations = ()
             if self._near2far_targets:
                 from .near2far import (
                     add_near2far_monitors,
-                    farfield_values,
+                    read_farfields,
+                    default_farfield_objective,
                     farfield_adjoint_sources,
+                    selected_farfield,
                 )
 
                 near_monitors = add_near2far_monitors(
@@ -3879,12 +3171,7 @@ class MultiTDAObjective:
                     self.max_frequency,
                     chunk_layout=self._simulation_spec.chunk_layout,
                 )
-                fns, signals = self._resolved_target_callbacks(
-                    validate_pairs=need_gradient
-                )
-                near_fns = tuple(fns[i] for i in self._near2far_indices)
-                near_signals = tuple(signals[i] for i in self._near2far_indices)
-            _require_no_meep_symmetries(sim_fwd)
+            _validate_meep_symmetries(sim_fwd)
             if (
                 need_gradient
                 and getattr(sim_fwd, "symmetries", ())
@@ -3908,6 +3195,9 @@ class MultiTDAObjective:
                     "simulation=SimulationSpec(...)"
                 )
             self._resolve_runtime_surface_coordinate_system(is_cylindrical)
+            _validate_field_components(
+                (component for component, _ in self._monitor_groups), is_cylindrical
+            )
             if (
                 (self._has_flux_targets or self._has_eigenmode_targets)
                 and _is_cartesian_2d_simulation(sim_fwd)
@@ -3921,18 +3211,16 @@ class MultiTDAObjective:
                 )
             ):
                 raise ValueError(
-                    "2D flux and eigenmode target normals must lie in the " "x-y plane"
+                    "2D flux and eigenmode target normals must lie in the x-y plane"
                 )
             if need_gradient and is_cylindrical:
                 if forward_mode not in (-1, 0, 1):
-                    raise ValueError(
-                        "cylindrical gradient evaluation currently supports "
-                        "m=-1, 0, or +1"
-                    )
-                for target_component, monitor_position, target_index in zip(
+                    raise ValueError("cylindrical gradients require m=-1, 0, or +1")
+                for target_component, monitor_position, target_index, has_weight in zip(
                     self._monitor_target_components,
                     self._monitor_target_positions,
                     self._monitor_sample_target_indices,
+                    self._monitor_has_weight,
                 ):
                     if self._mixed_surface_target_mask[target_index]:
                         continue
@@ -3940,19 +3228,21 @@ class MultiTDAObjective:
                         target_component,
                         forward_mode,
                         monitor_position,
+                        has_weight,
                     )
             dt = self.time_step(sim_fwd)
+            _warn_if_target_in_pml(self, sim_fwd, self._monitor_target_positions)
             run_history_dtype = history_storage_dtype(
                 sim_fwd,
                 self.history_dtype,
             )
             if need_gradient:
                 gradient_components = _native_design_components(
-                    sim_fwd, self.design, self.gradient_components
+                    sim_fwd, self._design, self.gradient_components
                 )
-                gradient_scale = _native_design_gradient_scale(sim_fwd, self.design)
+                gradient_scale = _native_design_gradient_scale(sim_fwd, self._design)
                 native_history = _NativeDesignHistorySet(
-                    self.design,
+                    self._design,
                     gradient_components,
                     run_history_dtype,
                     lambda shape: self._make_history_memmap(
@@ -3965,20 +3255,24 @@ class MultiTDAObjective:
             if self._has_eigenmode_targets and any(
                 fields is None
                 for target, fields in zip(
-                    self._eigenmode_targets,
+                    self._temporal_targets,
                     self._reference_mode_fields,
                 )
-                if target is not None
+                if isinstance(target, EigenmodeCoefficientTarget)
             ):
                 reference_mode_fields = list(self._reference_mode_fields)
-                for target_index, target in enumerate(self._eigenmode_targets):
+                profiles_by_target = {}
+                for target_index, target in enumerate(self._temporal_targets):
                     if (
-                        target is not None
+                        isinstance(target, EigenmodeCoefficientTarget)
                         and reference_mode_fields[target_index] is None
                     ):
-                        reference_mode_fields[target_index] = sample_reference_mode(
-                            sim_fwd, target
-                        )
+                        key = id(target)
+                        if key not in profiles_by_target:
+                            profiles_by_target[key] = sample_reference_mode(
+                                sim_fwd, target
+                            )
+                        reference_mode_fields[target_index] = profiles_by_target[key]
                 self._reference_mode_fields = tuple(reference_mode_fields)
             eigenmode_projection_weights = None
             if streaming_eigenmode_overlap:
@@ -3986,8 +3280,11 @@ class MultiTDAObjective:
                     _coefficient_projection_weights(
                         self._reference_mode_fields[target_index],
                         self.target_normals[target_index],
-                        self.target_spatial_weights[target_index],
+                        self._temporal_spatial_weights[target_index],
                         cylindrical=self._is_cylindrical,
+                        components=self._temporal_targets[
+                            target_index
+                        ]._selected_components,
                     )
                     for target_index in range(len(self.wavelength_bands))
                 )
@@ -4072,6 +3369,10 @@ class MultiTDAObjective:
                                 sim,
                                 (component,) * len(self.target_positions[target_index]),
                                 stencil[0],
+                                positions=self.target_positions[target_index],
+                                weights=self._temporal_spatial_weights[
+                                    target_index
+                                ].ravel(),
                             )
                         overlap_monitors.append(overlap_monitor)
                         overlap_stencils_by_band.append(overlap_stencils)
@@ -4081,19 +3382,22 @@ class MultiTDAObjective:
                     fwd_monitor["groups"] = []
                     for target_component, target_indices in self._monitor_groups:
                         indices = np.asarray(target_indices, dtype=np.intp)
-                        monitor = FastPointMonitor(
-                            sim,
-                            target_component,
-                            [
-                                self._monitor_target_positions[index]
-                                for index in target_indices
-                            ],
-                        )
+                        positions = [
+                            self._monitor_target_positions[index]
+                            for index in target_indices
+                        ]
+                        monitor = FastPointMonitor(sim, target_component, positions)
                         indexed_stencil = monitor.indexed_transpose_stencil()
                         _validate_indexed_monitor_support(
                             sim,
                             (target_component,) * len(target_indices),
                             indexed_stencil[0],
+                            positions=positions,
+                            weights=(
+                                self._monitor_has_weight[indices]
+                                if is_cylindrical
+                                else ()
+                            ),
                         )
                         group = {
                             "indices": indices,
@@ -4268,8 +3572,7 @@ class MultiTDAObjective:
                     for history in fwd_histories.values()
                 ):
                     raise RuntimeError(
-                        "forward callback count is not aligned with the Nyquist "
-                        "sampling interval"
+                        "forward callback count is not aligned with sampling_interval"
                     )
             monitor_stop = _monitor_history_stop(
                 full_monitor_times,
@@ -4296,7 +3599,7 @@ class MultiTDAObjective:
                     offsets, source_data, source_weights = group["indexed_stencil"]
                     if offsets.shape != (len(group["indices"]) + 1,):
                         raise RuntimeError(
-                            "MultiTDAObjective indexed monitor "
+                            "BroadbandTDAObjective indexed monitor "
                             "stencil count does not match its targets"
                         )
                     for group_index, target_index in enumerate(group["indices"]):
@@ -4318,8 +3621,12 @@ class MultiTDAObjective:
                 self.chunk_balancer.capture_timing(sim_fwd) if balance_enabled else None
             )
             if self._near2far_targets:
-                near_fields, near_values = farfield_values(
-                    sim_fwd, near_monitors, self._near2far_targets, near_fns, dt
+                near_fields = read_farfields(
+                    sim_fwd, near_monitors, self._near2far_targets
+                )
+                far_observations = tuple(
+                    selected_farfield(target, field, is_cylindrical)
+                    for target, field in zip(self._near2far_targets, near_fields)
                 )
                 self.last_far_fields = tuple(f.copy() for f in near_fields)
                 self.last_actual_time = actual_time
@@ -4328,18 +3635,36 @@ class MultiTDAObjective:
             fwd_monitor["overlap_stencils"] = None
             if native_history is not None:
                 native_history.release_forward(
-                    keep_material_plans=self._reuse_simulation_for_adjoint
-                    and not is_cylindrical
+                    keep_material_plans=restart_forward and not is_cylindrical
                 )
-            if not (need_gradient and self._reuse_simulation_for_adjoint):
+            if not restart_forward:
                 sim_fwd.reset_meep()
                 sim_fwd = None
             gc.collect()
 
             filtered_monitors = None
             filtered_adjoint_signals = None
-            deduplicated_fft_cache = None
-            if distributed_history_active:
+            if self.objective is not None:
+                filtered = self._joint_filtered_histories(
+                    monitor_history, streaming_eigenmode_overlap
+                )
+                callback_error = None
+                try:
+                    total_fom, filtered_adjoint_signals, near_covectors = (
+                        self._joint_observation_pullbacks(
+                            filtered,
+                            streaming_eigenmode_overlap,
+                            far_observations,
+                            need_gradient,
+                        )
+                    )
+                except Exception as exc:
+                    callback_error = exc
+                self._synchronize_distributed_target_error(
+                    callback_error, "joint objective"
+                )
+                del filtered
+            elif distributed_history_active:
                 band_objectives = self._distributed_builtin_band_objectives(
                     distributed_history_layout
                 )
@@ -4355,22 +3680,12 @@ class MultiTDAObjective:
                 except Exception as exc:
                     callback_error = exc
                 self._synchronize_distributed_target_error(
-                    callback_error, "modal callback"
+                    callback_error, "modal objective"
                 )
             elif self._uses_deduplicated_monitors:
-                fom_fns, _ = self._resolved_band_callbacks(validate_pairs=False)
-                if any(fom_fn is not None for fom_fn in fom_fns):
-                    deduplicated_fft_cache = _TemporalFilterCache(
-                        monitor_history[:, mp.my_rank() :: mp.count_processors()],
-                        self.kernel_length,
-                    )
-                    band_objectives = self._distributed_deduplicated_band_objectives(
-                        monitor_history, fft_cache=deduplicated_fft_cache
-                    )
-                else:
-                    band_objectives = self._distributed_deduplicated_band_objectives(
-                        monitor_history
-                    )
+                band_objectives = self._distributed_deduplicated_band_objectives(
+                    monitor_history
+                )
             else:
                 filtered_monitors = self._distributed_filter_monitor_signals(
                     monitor_history
@@ -4386,58 +3701,33 @@ class MultiTDAObjective:
                 except Exception as exc:
                     callback_error = exc
                 self._synchronize_distributed_target_error(
-                    callback_error, "band callback"
+                    callback_error, "band objective"
                 )
-            if self._near2far_targets:
-                combined_values = np.empty(len(self.targets))
-                combined_values[list(self._temporal_indices)] = band_objectives
-                combined_values[list(self._near2far_indices)] = near_values
-                band_objectives = combined_values
-            band_losses = -band_objectives
-            scalarization_error = None
-            try:
-                total_fom, band_coeffs, scalarization_info = (
-                    self._evaluate_scalarization(
-                        band_objectives,
+            if self.objective is None:
+                total_fom = float(np.sum(band_objectives))
+                if self._near2far_targets:
+                    near_value, near_covectors = _objective_value_and_grad(
+                        self,
+                        default_farfield_objective(
+                            self._near2far_targets, is_cylindrical
+                        ),
+                        far_observations,
+                        dt,
                         need_gradient=need_gradient,
                     )
-                )
-                if self._near2far_targets and (
-                    not np.isfinite(total_fom)
-                    or (need_gradient and not np.all(np.isfinite(band_coeffs)))
-                ):
-                    raise ValueError(
-                        "mixed scalarization value and coefficients must be finite"
-                    )
-            except Exception as exc:
-                scalarization_error = exc
-            self._synchronize_distributed_target_error(
-                scalarization_error, "scalarization"
-            )
-            self.last_band_objectives = band_objectives
-            self.last_band_losses = band_losses
-            self.last_band_coeffs = band_coeffs
-            self.last_scalarization_info = scalarization_info
-            self.last_smooth_min = (
-                scalarization_info.get("smooth_min")
-                if isinstance(scalarization_info, dict)
-                else None
-            )
+                    total_fom += near_value
+                    if not np.isfinite(total_fom):
+                        raise ValueError("mixed near-to-far objective must be finite")
             self.last_total_fom = total_fom
-            if self._near2far_targets:
-                if need_gradient:
-                    near_sources = farfield_adjoint_sources(
-                        sim_fwd,
-                        near_monitors,
-                        self._near2far_targets,
-                        near_fields,
-                        near_fns,
-                        near_signals,
-                        np.asarray(band_coeffs)[list(self._near2far_indices)],
-                        source_time,
-                        dt,
-                    )
-                    band_coeffs = np.asarray(band_coeffs)[list(self._temporal_indices)]
+            if self._near2far_targets and need_gradient:
+                near_sources = farfield_adjoint_sources(
+                    sim_fwd,
+                    near_monitors,
+                    self._near2far_targets,
+                    near_fields,
+                    near_covectors,
+                    source_time,
+                )
             if not need_gradient:
                 return total_fom, None
             histories_too_short = any(
@@ -4445,13 +3735,13 @@ class MultiTDAObjective:
             )
             if histories_too_short:
                 raise RuntimeError(
-                    "MultiTDAObjective gradient requires at least two field samples; "
-                    "increase t_final or decrease sampling_interval"
+                    "BroadbandTDAObjective gradient requires at least two field samples. "
+                    "Increase t_final or decrease sampling_interval"
                 )
             if monitor_times.shape[0] < 4:
                 raise RuntimeError(
-                    "MultiTDAObjective gradient requires at least four monitor samples "
-                    "for cubic adjoint-source interpolation; increase t_final"
+                    "BroadbandTDAObjective gradient requires at least four monitor samples "
+                    "for cubic adjoint-source interpolation. Increase t_final"
                 )
 
             preprocess_start = time.perf_counter() if balance_enabled else None
@@ -4460,32 +3750,28 @@ class MultiTDAObjective:
                 distributed_adjoint_histories = (
                     self._distributed_builtin_adjoint_histories(
                         distributed_history_layout,
-                        band_coeffs,
                     )
                 )
                 adj_signals = None
             elif streaming_eigenmode_overlap:
                 adj_signals = self._filter_transpose_eigenmode_overlap_covectors(
                     filtered_adjoint_signals,
-                    band_coeffs,
                 )
-            elif self._uses_deduplicated_monitors:
+            elif self._uses_deduplicated_monitors and self.objective is None:
                 adj_signals = self._distributed_deduplicated_adjoint_signals(
                     monitor_history,
-                    band_coeffs,
-                    **(
-                        {"fft_cache": deduplicated_fft_cache}
-                        if deduplicated_fft_cache is not None
-                        else {}
-                    ),
                 )
             else:
                 adj_signals = self._filter_transpose_adjoint_signals(
                     filtered_adjoint_signals,
-                    band_coeffs,
                 )
+                if self._uses_deduplicated_monitors:
+                    # Sum all band entries mapping to the same physical source.
+                    unique = np.zeros(monitor_history.shape, dtype=adj_signals.dtype)
+                    for j, channel in enumerate(self._flat_to_monitor_indices):
+                        unique[:, channel] += adj_signals[:, j]
+                    adj_signals = unique
             del filtered_adjoint_signals
-            deduplicated_fft_cache = None
             if not distributed_history_active:
                 del monitor_history
             del filtered_monitors
@@ -4503,8 +3789,6 @@ class MultiTDAObjective:
                     monitor_times,
                     source_time,
                     dt,
-                    effective_adjoint_source_sizes,
-                    effective_adjoint_source_amplitudes,
                 )
                 distributed_adjoint_histories = None
             elif streaming_eigenmode_overlap:
@@ -4515,14 +3799,13 @@ class MultiTDAObjective:
                     monitor_times,
                     source_time,
                     dt,
-                    effective_adjoint_source_amplitudes,
                 )
                 adjoint_midpoint = False
                 del adj_signals
             else:
                 source_parity = np.asarray(
                     [
-                        -1.0 if _is_magnetic_component(component) else 1.0
+                        -1.0 if mp.is_magnetic(component) else 1.0
                         for component in self._monitor_target_components
                     ]
                 )
@@ -4549,9 +3832,7 @@ class MultiTDAObjective:
                 magnetic_indices = [
                     sample_index
                     for sample_index in active_source_indices
-                    if _is_magnetic_component(
-                        self._monitor_target_components[sample_index]
-                    )
+                    if mp.is_magnetic(self._monitor_target_components[sample_index])
                 ]
                 if t_array.size >= 4:
                     shifted_source_functions = {
@@ -4575,14 +3856,10 @@ class MultiTDAObjective:
                 for sample_index, (
                     target_component,
                     monitor_position,
-                    source_size,
-                    source_amplitude,
                 ) in enumerate(
                     zip(
                         self._monitor_target_components,
                         self._monitor_target_positions,
-                        effective_adjoint_source_sizes,
-                        effective_adjoint_source_amplitudes,
                     )
                 ):
                     indexed_stencil = (
@@ -4594,7 +3871,7 @@ class MultiTDAObjective:
                         continue
                     adj_source_func = (
                         shifted_source_functions[sample_index]
-                        if _is_magnetic_component(target_component)
+                        if mp.is_magnetic(target_component)
                         else base_source_functions[sample_index]
                     )
                     adjoint_sources.extend(
@@ -4602,8 +3879,6 @@ class MultiTDAObjective:
                             mp.CustomSource(src_func=adj_source_func),
                             target_component,
                             monitor_position,
-                            source_size,
-                            source_amplitude,
                             indexed_stencil,
                         )
                     )
@@ -4612,7 +3887,7 @@ class MultiTDAObjective:
 
             if self._near2far_targets:
                 adjoint_sources.extend(near_sources)
-            if self._reuse_simulation_for_adjoint:
+            if restart_forward:
                 if is_cylindrical and forward_mode != 0:
                     sim_fwd.change_m(-forward_mode)
                 sim_adj = sim_fwd
@@ -4624,25 +3899,21 @@ class MultiTDAObjective:
                     sim_adj.fields.reset_timers()
                 sim_adj.change_sources(adjoint_sources)
             elif is_cylindrical:
-                sim_adj = self._simulation_spec.make(
+                sim_adj = self._run_spec.make(
                     adjoint_sources,
                     m=-forward_mode,
                 )
             else:
-                sim_adj = self.sim_factory(adjoint_sources)
-            _require_no_meep_symmetries(sim_adj)
-            _prepare_native_material(sim_adj, self.design)
-            _validate_adjoint_source_amplitudes(
-                sim_adj,
-                effective_adjoint_source_amplitudes,
-            )
+                sim_adj = self._run_factory(adjoint_sources)
+            _validate_meep_symmetries(sim_adj)
+            _prepare_native_material(sim_adj, self._design)
             native_accumulator = _NativeDesignAccumulator(
-                self.design,
+                self._design,
                 gradient_components,
                 native_history.signatures,
                 adjoint_midpoint,
             )
-            if self._reuse_simulation_for_adjoint and not is_cylindrical:
+            if restart_forward and not is_cylindrical:
                 native_accumulator.fields.update(
                     native_history.take_material_plans(sim_adj)
                 )
@@ -4664,7 +3935,7 @@ class MultiTDAObjective:
 
             previous_timings = [fwd_timing] if balance_enabled else []
             if balance_enabled:
-                self._simulation_spec.chunk_layout = self.chunk_balancer.rebalance(
+                self._run_spec.chunk_layout = self.chunk_balancer.rebalance(
                     sim_adj,
                     local_extra_work_seconds=balance_timing["extra_seconds"],
                     local_wall_seconds=time.perf_counter() - balance_wall_start,
@@ -4674,11 +3945,9 @@ class MultiTDAObjective:
             sim_adj.reset_meep()
             sim_adj = None
             del fwd_histories
-            gc.collect()
 
             gradient = (grad_grid * dt * gradient_scale).real.flatten()
             del grad_grid
-            gc.collect()
             return total_fom, gradient
         finally:
             if native_accumulator is not None:
@@ -4689,7 +3958,6 @@ class MultiTDAObjective:
                 fwd_monitor["groups"] = None
                 fwd_monitor["overlaps"] = None
             eigenmode_overlap_monitors = None
-            gc.collect()
             try:
                 try:
                     if sim_adj is not None:
@@ -4700,7 +3968,6 @@ class MultiTDAObjective:
             finally:
                 if native_history is not None:
                     native_history.cleanup_memmaps()
-                gc.collect()
 
     def filter_monitor_signals(self, signals: np.ndarray) -> np.ndarray:
         """Apply one temporal bandpass filter to each monitor signal.
@@ -4708,7 +3975,7 @@ class MultiTDAObjective:
         Args:
             signals: Flat real or complex monitor history with shape
                 `(n_time, total_raw_target_channels)`. The contiguous slice for
-                target `i` is filtered by kernel `i` and weight `i`.
+                target `i` is filtered by kernel `i`.
 
         Returns:
             Flat filtered history with all `n_time + kernel_length - 1` rows.
@@ -4721,7 +3988,7 @@ class MultiTDAObjective:
         expected_width = len(self._flat_target_positions)
         if signals.ndim != 2 or signals.shape[1] != expected_width:
             raise ValueError(
-                "signals must have shape " "(n_time, total_raw_target_channels)"
+                "signals must have shape (n_time, total_raw_target_channels)"
             )
         output_time_count = signals.shape[0] + self.kernel_length - 1
         output_dtype = signals.dtype
@@ -4737,7 +4004,7 @@ class MultiTDAObjective:
             band_history = self._raw_target_history(signals, band_index)
             filtered[:, self._target_slices[band_index]] = temporal_convolve_signal(
                 band_history,
-                self.weights[band_index] * self.kernels[band_index],
+                self.kernels[band_index],
                 self.dt,
             )
         return filtered
@@ -4747,7 +4014,7 @@ class MultiTDAObjective:
             signals,
             lambda band_index: temporal_convolve_signal(
                 self._raw_target_history(signals, band_index),
-                self.weights[band_index] * self.kernels[band_index],
+                self.kernels[band_index],
                 self.dt,
             ),
             output_time_count=signals.shape[0] + self.kernel_length - 1,

@@ -118,7 +118,16 @@ def mode_power(
     *,
     cylindrical: bool = False,
 ) -> float:
-    """Return signed power of a fixed mode on the supplied quadrature."""
+    """Return signed power of a fixed mode on the supplied quadrature.
+
+    Args:
+        mode_fields: Map Meep components to 1D arrays, one sample per point.
+            Supply both fields of each tangential E/H pair used in the sum.
+        normal: Signed coordinate-axis unit vector defining positive power.
+        spatial_weights: Nonnegative quadrature weights in point order.
+            Use None for unit weights.
+        cylindrical: Use cylindrical components with a radial or axial normal.
+    """
     active_pairs, arrays, weights = _normalized_mode_fields(
         mode_fields,
         normal,
@@ -165,7 +174,15 @@ def _sample_mode_fields(mode, positions, normal, *, cylindrical=False):
 
 
 def sample_reference_mode(sim: mp.Simulation, target) -> Dict[int, np.ndarray]:
-    """Solve and sample one fixed mode on every target quadrature point."""
+    """Return reference-mode fields in target point order.
+
+    Args:
+        sim: Meep simulation that supplies the geometry and coordinate system.
+            Cartesian simulations can solve the reference mode with MPB.
+        target: Resolved EigenmodeCoefficientTarget with quadrature points and
+            mode settings. Cylindrical targets require reference_mode_fields
+            and a reference_m equal to the simulation's azimuthal mode number.
+    """
     is_cylindrical = _is_cylindrical_simulation(sim)
     supplied_fields = getattr(target, "reference_mode_fields", None)
     if supplied_fields is not None:
@@ -173,7 +190,7 @@ def sample_reference_mode(sim: mp.Simulation, target) -> Dict[int, np.ndarray]:
             reference_m = getattr(target, "reference_m", None)
             if reference_m is None:
                 raise ValueError(
-                    "cylindrical EigenmodeCoefficientTarget reference_m is " "required"
+                    "cylindrical EigenmodeCoefficientTarget reference_m is required"
                 )
             simulation_m = getattr(sim, "m", 0)
             simulation_m = 0 if simulation_m is None else int(simulation_m)
@@ -284,8 +301,8 @@ def sample_reference_mode(sim: mp.Simulation, target) -> Dict[int, np.ndarray]:
         or abs(selected_frequency - target.frequency) > frequency_tolerance
     ):
         raise ValueError(
-            "selected eigenmode frequency does not match target frequency; "
-            "negative-normal targets require a reciprocal port medium"
+            "selected eigenmode frequency does not match target frequency. "
+            "Negative-normal targets require a reciprocal port medium"
         )
     selected_group_velocity = float(mode.group_velocity)
     if (
@@ -322,6 +339,7 @@ def _normalized_inputs(
     spatial_weights: Optional[Sequence[float]],
     *,
     cylindrical: bool = False,
+    components: Optional[Sequence[int]] = None,
 ):
     active_pairs, modes, weights = _normalized_mode_fields(
         mode_fields,
@@ -332,24 +350,31 @@ def _normalized_inputs(
     if not isinstance(histories, Mapping):
         raise TypeError("histories must map Meep components to arrays")
 
-    active_components = tuple(modes)
-    expected = set(active_components)
-    for electric, magnetic, _ in flux_component_pairs(
-        normal,
-        cylindrical=cylindrical,
-    ):
-        has_electric = electric in histories
-        has_magnetic = magnetic in histories
-        if has_electric != has_magnetic:
-            raise ValueError("histories must contain both components of each E/H pair")
-        if has_electric and {electric, magnetic}.isdisjoint(expected):
+    if components is None:
+        active_components = tuple(modes)
+        for electric, magnetic, _ in flux_component_pairs(
+            normal, cylindrical=cylindrical
+        ):
+            if (electric in histories) != (magnetic in histories):
+                raise ValueError(
+                    "histories must contain both components of each E/H pair"
+                )
+            if electric in histories and electric not in modes:
+                raise ValueError(
+                    "histories and mode_fields must contain the same component pairs"
+                )
+        if any(c not in histories for c in active_components):
             raise ValueError(
                 "histories and mode_fields must contain the same component pairs"
             )
-    if any(component not in histories for component in active_components):
-        raise ValueError(
-            "histories and mode_fields must contain the same component pairs"
-        )
+    else:
+        active_components = tuple(components)
+        if not active_components or any(
+            c not in modes or c not in histories for c in active_components
+        ):
+            raise ValueError(
+                "selected components require field histories and mode fields"
+            )
 
     arrays = {
         component: np.asarray(histories[component]) for component in active_components
@@ -391,13 +416,16 @@ def _projection_weights_from_normalized(
     modes: Mapping[int, np.ndarray],
     weights: np.ndarray,
     normalization: float,
+    components: Optional[Sequence[int]] = None,
 ):
     electric_weights = {}
     magnetic_weights = {}
     for electric, magnetic, sign in active_pairs:
         common = 0.5 * normalization * sign * weights
-        electric_weights[electric] = common * np.conjugate(modes[magnetic])
-        magnetic_weights[magnetic] = common * np.conjugate(modes[electric])
+        if components is None or electric in components:
+            electric_weights[electric] = common * np.conjugate(modes[magnetic])
+        if components is None or magnetic in components:
+            magnetic_weights[magnetic] = common * np.conjugate(modes[electric])
     return electric_weights, magnetic_weights
 
 
@@ -407,6 +435,7 @@ def _coefficient_projection_weights(
     spatial_weights: Optional[Sequence[float]] = None,
     *,
     cylindrical: bool = False,
+    components: Optional[Sequence[int]] = None,
 ):
     """Return fixed spatial weights for electric and magnetic overlaps."""
     active_pairs, modes, weights = _normalized_mode_fields(
@@ -421,6 +450,7 @@ def _coefficient_projection_weights(
         modes,
         weights,
         normalization,
+        components,
     )
 
 
@@ -468,12 +498,25 @@ def coefficient_history(
     spatial_weights: Optional[Sequence[float]] = None,
     *,
     cylindrical: bool = False,
+    components: Optional[Sequence[int]] = None,
 ) -> np.ndarray:
     """Project time-domain fields onto a fixed unit-power mode.
 
     Electric histories are evaluated at samples `0 .. N-2`. Magnetic
     histories are centered onto those samples as
-    `0.5 * (H[:-1] + H[1:])`.
+    `0.5 * (H[:-1] + H[1:])`. Selecting simulated field components
+    restricts the overlap numerator and retains the full reference-mode power.
+
+    Args:
+        histories: Meep component arrays of shape (N, points), or (N,) for
+            one point. Each component must contain the same N >= 2 samples.
+        mode_fields: Fixed tangential E/H pairs sampled at the same points.
+        normal: Signed coordinate-axis unit vector defining positive power.
+        spatial_weights: Nonnegative quadrature weights in point order.
+            Use None for unit weights.
+        cylindrical: Use cylindrical components with a radial or axial normal.
+        components: Simulated field components to project. None selects all
+            tangential components present in the reference mode.
     """
     (
         active_pairs,
@@ -488,6 +531,7 @@ def coefficient_history(
         normal,
         spatial_weights,
         cylindrical=cylindrical,
+        components=components,
     )
     n_samples = next(iter(matrices.values())).shape[0]
     dtype = np.result_type(
@@ -500,6 +544,7 @@ def coefficient_history(
         modes,
         weights,
         normalization,
+        components,
     )
     overlaps = np.zeros((n_samples, 2), dtype=dtype)
     for component, component_weights in electric_weights.items():
@@ -523,12 +568,26 @@ def coefficient_history_pullback(
     coefficient_covector: np.ndarray,
     *,
     cylindrical: bool = False,
+    components: Optional[Sequence[int]] = None,
 ) -> Dict[int, np.ndarray]:
     """Pull a coefficient-history covector back to raw E/H histories.
 
     The fixed mode is not differentiated. Returned arrays use TAMA's
     bilinear complex-covector convention:
     `dJ = Re(sum(component_covector * d_component))`.
+
+    Args:
+        histories: Original component arrays of shape (N, points), or (N,)
+            for one point. Each component must contain the same N >= 2 samples.
+        mode_fields: Fixed tangential E/H pairs used in coefficient_history.
+        normal: Signed coordinate-axis unit vector used for the projection.
+        spatial_weights: Quadrature weights used for the projection, or None
+            for unit weights.
+        coefficient_covector: Complex derivative weights of shape (N - 1,),
+            one per sample of the mode coefficient.
+        cylindrical: Use cylindrical components with a radial or axial normal.
+        components: Simulated field components used for the projection.
+            None selects all tangential components in the reference mode.
     """
     (
         active_pairs,
@@ -543,6 +602,7 @@ def coefficient_history_pullback(
         normal,
         spatial_weights,
         cylindrical=cylindrical,
+        components=components,
     )
     n_samples, n_points = next(iter(matrices.values())).shape
     covector = np.asarray(coefficient_covector)
@@ -563,6 +623,7 @@ def coefficient_history_pullback(
         modes,
         weights,
         normalization,
+        components,
     )
     pulled_back = {
         component: np.zeros((n_samples, n_points), dtype=dtype)

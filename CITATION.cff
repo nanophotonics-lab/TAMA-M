@@ -4,11 +4,10 @@ message: >-
   and exact source revision used in your work.
 title: "TAMA-M: Time-domain Adjoint with Memory-efficient Acceleration for Meep"
 type: software
-version: "0.7.0a1"
-date-released: "2026-11-06"
+version: "0.7.0a2"
 authors:
   - family-names: Park
     given-names: JaeHyeon
 repository-code: "https://github.com/nanophotonics-lab/TAMA-M"
 url: "https://tama-adjoint.readthedocs.io/en/latest/"
-license: GPL-3.0-only
+license: GPL-3.0-or-later

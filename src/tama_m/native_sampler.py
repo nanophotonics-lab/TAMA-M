@@ -9,8 +9,8 @@ except ModuleNotFoundError as exc:
     if exc.name not in ("tama_m_native", "tama_m_native.native_sampler"):
         raise
     raise ImportError(
-        "TAMA native sampler extension is not built; install tama-m-native "
-        "from native/meep in the active Meep/MPI conda environment."
+        "TAMA native sampler extension is not built. Install tama-m-native "
+        "from TAMA-M/native in the active Meep/MPI conda environment."
     ) from exc
 
 _sys.modules[__name__] = _native

@@ -157,13 +157,11 @@ def _native_layout(simulation):
         probe.reset_meep()
 
 
-def _run_effective_source(simulation, decision, position, component):
+def _run_point_source(simulation, decision, position, component):
     source = mp.Source(
         mp.GaussianSource(frequency=1.0, fwidth=0.5),
         component=component,
         center=position,
-        size=decision.source_sizes[0],
-        amplitude=decision.source_amplitudes[0],
     )
     sim = simulation.make([source])
     try:
@@ -187,18 +185,10 @@ def _make_cylindrical_objective(objective_kind, *, adaptive=True):
         air,
         dielectric,
     )
-    design = tm.DesignGrid(
-        material_grid=material_grid,
-        center=design_center,
-        size=design_size,
-        shape=shape,
-        background=air,
-        design_material=dielectric,
-        coordinate_system="cylindrical",
-    )
+    design = mp.Block(center=design_center, size=design_size, material=material_grid)
     source_position = mp.Vector3(0.8, 0.0, -0.65)
-    target = tm.PointTarget(
-        position=mp.Vector3(0.8, 0.0, 0.65),
+    target = tm.FieldTarget(
+        positions=mp.Vector3(0.8, 0.0, 0.65),
         component=mp.Er,
     )
     simulation = tm.SimulationSpec(
@@ -207,13 +197,7 @@ def _make_cylindrical_objective(objective_kind, *, adaptive=True):
             mp.PML(0.3, direction=mp.R),
             mp.PML(0.3, direction=mp.Z),
         ],
-        geometry=[
-            mp.Block(
-                center=design_center,
-                size=design_size,
-                material=material_grid,
-            )
-        ],
+        geometry=[design],
         sources=[
             mp.Source(
                 mp.GaussianSource(
@@ -241,12 +225,10 @@ def _make_cylindrical_objective(objective_kind, *, adaptive=True):
     if objective_kind == "tda":
         objective = tm.TDAObjective(target=target, **common)
     else:
-        objective = tm.MultiTDAObjective(
+        objective = tm.BroadbandTDAObjective(
             targets=[target],
             wavelength_bands=[(0.9, 2.0)],
-            weights=[1.0],
             kernel_length=7,
-            pixel_chunk=2,
             **common,
         )
     return objective, shape
@@ -263,26 +245,12 @@ def _make_cartesian_3d_objective():
         mp.Vector3(*shape),
         air,
         dielectric,
-        do_averaging=False,
     )
-    design = tm.DesignGrid(
-        material_grid=material_grid,
-        center=design_center,
-        size=design_size,
-        shape=shape,
-        background=air,
-        design_material=dielectric,
-    )
+    design = mp.Block(center=design_center, size=design_size, material=material_grid)
     source_position = mp.Vector3(-0.75, -0.25, 0.125)
     simulation = tm.SimulationSpec(
         cell_size=mp.Vector3(3.0, 3.0, 3.0),
-        geometry=[
-            mp.Block(
-                center=design_center,
-                size=design_size,
-                material=material_grid,
-            )
-        ],
+        geometry=[design],
         sources=[
             mp.Source(
                 mp.GaussianSource(frequency=0.8, fwidth=0.6, cutoff=3),
@@ -291,14 +259,13 @@ def _make_cartesian_3d_objective():
             )
         ],
         resolution=resolution,
-        dimensions=3,
         eps_averaging=False,
     )
     objective = tm.TDAObjective(
         design=design,
         simulation=simulation,
-        target=tm.PointTarget(
-            position=mp.Vector3(0.75, 0.25, -0.125),
+        target=tm.FieldTarget(
+            positions=mp.Vector3(0.75, 0.25, -0.125),
             component=mp.Ex,
         ),
         t_final=2.0,
@@ -333,10 +300,7 @@ def test_adaptive_balancer_updates_a_real_meep_partition():
 
     balancer = tm.AdaptiveAdjointChunkBalancer(
         protected_points=[source_center],
-        sensitivity=0.5,
         imbalance_threshold=1.001,
-        protected_gap_cells=2.0,
-        min_chunk_cells=4,
     )
     next_layout = balancer.rebalance(
         sim,
@@ -394,11 +358,8 @@ def test_prepare_initial_layout_bootstraps_real_meep_mixed_2d_topology():
     )
     simulation = tm.SimulationSpec(
         cell_size=cell_size,
-        boundary_layers=[],
-        geometry=[],
         sources=[forward_source],
         resolution=resolution,
-        dimensions=2,
         geometry_center=geometry_center,
     )
     balancer = tm.AdaptiveAdjointChunkBalancer(
@@ -410,14 +371,9 @@ def test_prepare_initial_layout_bootstraps_real_meep_mixed_2d_topology():
         simulation,
         forward_sources=(forward_source,),
         adjoint_source_positions=(target_position,),
-        adjoint_source_size=mp.Vector3(),
-        adjoint_source_amplitude=1.0,
     )
 
     assert decision.method == "layout"
-    assert decision.source_sizes == (mp.Vector3(),)
-    assert decision.source_amplitudes == (1.0,)
-    assert decision.changed_axes == ((),)
     layout = decision.chunk_layout
     assert layout is simulation.chunk_layout
     assert _split_axes(layout) == {mp.X, mp.Y}
@@ -439,7 +395,7 @@ def test_prepare_initial_layout_bootstraps_real_meep_mixed_2d_topology():
     )
     assert sorted(proc_ids) == list(range(nproc))
     assert sorted(target_proc_ids) == list(range(nproc))
-    _run_effective_source(simulation, decision, target_position, mp.Ez)
+    _run_point_source(simulation, decision, target_position, mp.Ez)
 
 
 @pytest.mark.mpi4
@@ -476,11 +432,8 @@ def test_prepare_initial_layout_bootstraps_real_meep_mixed_3d_topology():
     )
     simulation = tm.SimulationSpec(
         cell_size=cell_size,
-        boundary_layers=[],
-        geometry=[],
         sources=[forward_source],
         resolution=resolution,
-        dimensions=3,
         geometry_center=geometry_center,
     )
     balancer = tm.AdaptiveAdjointChunkBalancer(
@@ -492,14 +445,9 @@ def test_prepare_initial_layout_bootstraps_real_meep_mixed_3d_topology():
         simulation,
         forward_sources=(forward_source,),
         adjoint_source_positions=(target_position,),
-        adjoint_source_size=mp.Vector3(),
-        adjoint_source_amplitude=1.0,
     )
 
     assert decision.method == "layout"
-    assert decision.source_sizes == (mp.Vector3(),)
-    assert decision.source_amplitudes == (1.0,)
-    assert decision.changed_axes == ((),)
     layout = decision.chunk_layout
     assert layout is simulation.chunk_layout
     axes = _split_axes(layout)
@@ -528,8 +476,6 @@ def test_prepare_initial_layout_bootstraps_real_meep_mixed_3d_topology():
         mp.GaussianSource(frequency=1.0, fwidth=0.5),
         component=mp.Ex,
         center=target_position,
-        size=decision.source_sizes[0],
-        amplitude=decision.source_amplitudes[0],
     )
     sim = simulation.make([adjoint_source])
     sim.run(until=0.1)
@@ -559,7 +505,8 @@ def test_cartesian_3d_objective_gradient_runs_twice_with_adaptive_layout():
         gradients.append(gradient)
 
         assert objective.last_chunk_balance is not None
-        assert len(_split_axes(objective._simulation_spec.chunk_layout)) >= 2
+        assert objective._simulation_spec.chunk_layout is None
+        assert len(_split_axes(objective._run_spec.chunk_layout)) >= 2
 
     assert np.all(np.isfinite(values))
     assert all(gradient.shape == (np.prod(shape),) for gradient in gradients)
@@ -588,7 +535,6 @@ def test_adaptive_balancer_updates_real_cylindrical_partition():
         geometry_center=geometry_center,
         resolution=resolution,
         dimensions=mp.CYLINDRICAL,
-        m=0,
         sources=[source],
     )
     sim.run(until=0.5)
@@ -632,7 +578,6 @@ def test_adaptive_balancer_updates_real_cylindrical_partition():
         geometry_center=geometry_center,
         resolution=resolution,
         dimensions=mp.CYLINDRICAL,
-        m=0,
         sources=[source],
         chunk_layout=next_layout,
     )
@@ -676,19 +621,16 @@ def test_cylindrical_objective_runs_with_adaptive_balancer(objective_kind):
         atol=1e-12,
     )
     assert objective.last_source_boundary_decision.method == "layout"
-    assert all(
-        size == mp.Vector3()
-        for size in objective.last_source_boundary_decision.source_sizes
-    )
     assert objective.last_chunk_balance is not None
     assert set(objective.last_chunk_balance.topology) & {"R", "Z"}
-    assert _topology_signature(
-        objective._simulation_spec.chunk_layout
-    ) == _topology_signature(native_layout)
+    assert objective._simulation_spec.chunk_layout is None
+    assert _topology_signature(objective._run_spec.chunk_layout) == _topology_signature(
+        native_layout
+    )
 
 
 @pytest.mark.mpi4
-def test_auto_finite_fallback_preserves_real_meep_mixed_2d_topology():
+def test_unplaceable_point_is_rejected_on_real_meep_2d_topology():
     nproc = mp.count_processors()
     if nproc < 4:
         pytest.skip("requires at least four MPI ranks")
@@ -697,11 +639,7 @@ def test_auto_finite_fallback_preserves_real_meep_mixed_2d_topology():
     target_position = mp.Vector3()
     simulation = tm.SimulationSpec(
         cell_size=mp.Vector3(4.0, 4.0),
-        boundary_layers=[],
-        geometry=[],
-        sources=[],
         resolution=resolution,
-        dimensions=2,
         geometry_center=mp.Vector3(),
     )
     native_layout = _native_layout(simulation)
@@ -712,25 +650,16 @@ def test_auto_finite_fallback_preserves_real_meep_mixed_2d_topology():
         min_chunk_cells=2,
     )
 
-    decision = balancer.prepare_initial_layout(
-        simulation,
-        adjoint_source_positions=(target_position,),
-        adjoint_source_size=mp.Vector3(),
-        adjoint_source_amplitude=1.0,
-    )
-
-    assert decision.method == "finite"
-    assert _topology_signature(decision.chunk_layout) == _topology_signature(
-        native_layout
-    )
-    assert _vector_values(decision.source_sizes[0]) == (0.25, 0.25, 0.0)
-    assert decision.source_amplitudes == (16.0,)
-    assert set(decision.changed_axes[0]) == {"x", "y"}
-    _run_effective_source(simulation, decision, target_position, mp.Ez)
+    with pytest.raises(ValueError, match="boundary constraints"):
+        balancer.prepare_initial_layout(
+            simulation,
+            adjoint_source_positions=(target_position,),
+        )
+    assert simulation.chunk_layout is None
 
 
 @pytest.mark.mpi8
-def test_auto_finite_fallback_preserves_real_meep_mixed_3d_topology():
+def test_unplaceable_point_is_rejected_on_real_meep_3d_topology():
     nproc = mp.count_processors()
     if nproc < 8:
         pytest.skip("requires at least eight MPI ranks")
@@ -739,11 +668,7 @@ def test_auto_finite_fallback_preserves_real_meep_mixed_3d_topology():
     target_position = mp.Vector3()
     simulation = tm.SimulationSpec(
         cell_size=mp.Vector3(4.0, 4.0, 4.0),
-        boundary_layers=[],
-        geometry=[],
-        sources=[],
         resolution=resolution,
-        dimensions=3,
         geometry_center=mp.Vector3(),
     )
     native_layout = _native_layout(simulation)
@@ -754,26 +679,17 @@ def test_auto_finite_fallback_preserves_real_meep_mixed_3d_topology():
         min_chunk_cells=2,
     )
 
-    decision = balancer.prepare_initial_layout(
-        simulation,
-        adjoint_source_positions=(target_position,),
-        adjoint_source_size=mp.Vector3(),
-        adjoint_source_amplitude=1.0,
-    )
-
-    assert decision.method == "finite"
-    assert _topology_signature(decision.chunk_layout) == _topology_signature(
-        native_layout
-    )
-    assert _vector_values(decision.source_sizes[0]) == (0.25, 0.25, 0.25)
-    assert decision.source_amplitudes == (64.0,)
-    assert set(decision.changed_axes[0]) == {"x", "y", "z"}
-    _run_effective_source(simulation, decision, target_position, mp.Ex)
+    with pytest.raises(ValueError, match="boundary constraints"):
+        balancer.prepare_initial_layout(
+            simulation,
+            adjoint_source_positions=(target_position,),
+        )
+    assert simulation.chunk_layout is None
 
 
 if __name__ == "__main__":
     test_adaptive_balancer_updates_a_real_meep_partition()
     test_prepare_initial_layout_bootstraps_real_meep_mixed_2d_topology()
     test_prepare_initial_layout_bootstraps_real_meep_mixed_3d_topology()
-    test_auto_finite_fallback_preserves_real_meep_mixed_2d_topology()
-    test_auto_finite_fallback_preserves_real_meep_mixed_3d_topology()
+    test_unplaceable_point_is_rejected_on_real_meep_2d_topology()
+    test_unplaceable_point_is_rejected_on_real_meep_3d_topology()

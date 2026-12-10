@@ -1,7 +1,7 @@
 """Compare the custom operator with Meep's geometric Kottke interface average.
 
-The independent oracle is geom_epsilon::eff_chi1inv_matrix in Meep v1.34.0:
-https://github.com/NanoComp/meep/blob/v1.34.0/src/meepgeom.cpp
+The independent oracle is geom_epsilon::eff_chi1inv_matrix in Meep:
+https://github.com/NanoComp/meep/blob/3e7b7fee0da4a9b91b07acd9f71d35d674396563/src/meepgeom.cpp
 This is a derived regression.
 """
 
@@ -9,7 +9,7 @@ import meep as mp
 import numpy as np
 import pytest
 
-import tama_m as tm
+from tama_m.design_collection import _as_design_grid
 from tama_m.sampling_grid import _prepare_native_material
 
 
@@ -63,17 +63,9 @@ def _plane_coefficients(mode, axis):
             second,
             weights=weights,
             beta=np.inf,
-            eta=0.5,
             do_averaging=True,
         )
-        design = tm.DesignGrid(
-            material_grid=grid,
-            center=mp.Vector3(),
-            size=mp.Vector3(1, 1, 1),
-            shape=(5, 5, 5),
-            background=first,
-            design_material=second,
-        )
+        design = mp.Block(size=mp.Vector3(1, 1, 1), material=grid)
         geometry = [mp.Block(size=design.size, material=grid)]
     sim = mp.Simulation(
         cell_size=mp.Vector3(1.5, 1.5, 1.5),
@@ -81,12 +73,11 @@ def _plane_coefficients(mode, axis):
         default_material=first,
         resolution=resolution,
         force_all_components=True,
-        eps_averaging=True,
         subpixel_tol=1e-10,
     )
     try:
         if mode == "tama":
-            _prepare_native_material(sim, design)
+            _prepare_native_material(sim, _as_design_grid(design, sim))
         sim.init_sim()
         values = []
         for i, component in enumerate((mp.Ex, mp.Ey, mp.Ez)):

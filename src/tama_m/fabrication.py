@@ -2,8 +2,6 @@
 
 import numpy as np
 
-_IDENTITY_PROJECTION_BETA = np.sqrt(np.finfo(float).eps)
-
 
 def _real_array(values, name: str) -> np.ndarray:
     array = np.asarray(values)
@@ -45,7 +43,7 @@ def _filter_settings(
         try:
             spacing = tuple(spacing)
         except TypeError as exc:
-            raise TypeError("spacing must be a real scalar or sequence")
+            raise TypeError("spacing must be a real scalar or sequence") from exc
         if len(spacing) != len(shape):
             raise ValueError("spacing must have one entry per array axis")
         spacing = tuple(
@@ -138,8 +136,8 @@ def periodic_conic_filter(
     """Apply a normalized conic filter with circular periodic boundaries.
 
     The radius and spacing use the same physical length unit. Only axes in
-    ``periodic_axes`` are filtered; the other axes are left uncoupled. Thus a
-    3D full-cell design can use ``periodic_axes=(0, 1)`` to filter each z layer
+    `periodic_axes` are filtered. The other axes remain uncoupled. Thus a
+    3D full-cell design can use `periodic_axes=(0, 1)` to filter each z layer
     independently while wrapping across the x and y unit-cell seams.
 
     Args:
@@ -150,7 +148,7 @@ def periodic_conic_filter(
             and wraps every axis.
 
     Returns:
-        Filtered float array with the same shape as ``weights``.
+        Filtered float array with the same shape as `weights`.
     """
     return _apply_periodic_conic_filter(
         weights,
@@ -168,12 +166,17 @@ def periodic_conic_filter_vjp(
     spacing,
     periodic_axes=None,
 ) -> np.ndarray:
-    """Apply the exact discrete transpose of :func:`periodic_conic_filter`.
+    """Apply the exact discrete transpose of `periodic_conic_filter`.
 
     The normalized conic kernel is real and centrosymmetric, so its transpose
     has the same numerical action as the forward filter. This function applies
-    the conjugated Fourier transfer explicitly instead of relying on that
-    symmetry.
+    the conjugated Fourier transfer.
+
+    Args:
+        cotangent: Derivative with respect to the filtered design, shaped like the design.
+        radius: Positive filter radius in the same length units as spacing.
+        spacing: Positive scalar or one grid spacing per array axis.
+        periodic_axes: Axes to filter with circular boundaries. The default uses all axes.
     """
     return _apply_periodic_conic_filter(
         cotangent,
@@ -182,51 +185,3 @@ def periodic_conic_filter_vjp(
         periodic_axes=periodic_axes,
         transpose=True,
     )
-
-
-def _projection_settings(beta, eta) -> tuple[float, float]:
-    if isinstance(beta, (bool, np.bool_)) or np.iscomplexobj(np.asarray(beta)):
-        raise TypeError("beta must be a real scalar")
-    if isinstance(eta, (bool, np.bool_)) or np.iscomplexobj(np.asarray(eta)):
-        raise TypeError("eta must be a real scalar")
-    try:
-        beta = float(beta)
-        eta = float(eta)
-    except (TypeError, ValueError) as exc:
-        raise TypeError("beta and eta must be real scalars") from exc
-    if not np.isfinite(beta) or beta < 0.0:
-        raise ValueError("beta must be finite and nonnegative")
-    if not np.isfinite(eta) or not 0.0 <= eta <= 1.0:
-        raise ValueError("eta must be finite and lie in [0, 1]")
-    return beta, eta
-
-
-def tanh_projection(weights, *, beta, eta=0.5) -> np.ndarray:
-    """Apply the standard density-based hyperbolic-tangent projection."""
-    weights = _real_array(weights, "weights")
-    beta, eta = _projection_settings(beta, eta)
-    if beta <= _IDENTITY_PROJECTION_BETA:
-        return weights.copy()
-    denominator = np.tanh(beta * eta) + np.tanh(beta * (1.0 - eta))
-    return (np.tanh(beta * eta) + np.tanh(beta * (weights - eta))) / denominator
-
-
-def tanh_projection_vjp(
-    weights,
-    cotangent,
-    *,
-    beta,
-    eta=0.5,
-) -> np.ndarray:
-    """Apply the projection VJP at ``weights`` to ``cotangent``."""
-    weights = _real_array(weights, "weights")
-    cotangent = _real_array(cotangent, "cotangent")
-    if cotangent.shape != weights.shape:
-        raise ValueError("cotangent must match weights.shape")
-    beta, eta = _projection_settings(beta, eta)
-    if beta <= _IDENTITY_PROJECTION_BETA:
-        return cotangent.copy()
-    denominator = np.tanh(beta * eta) + np.tanh(beta * (1.0 - eta))
-    shifted_tanh = np.tanh(beta * (weights - eta))
-    derivative = beta * (1.0 - shifted_tanh**2) / denominator
-    return cotangent * derivative

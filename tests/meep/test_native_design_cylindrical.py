@@ -2,7 +2,8 @@ import meep as mp
 import numpy as np
 import pytest
 
-import tama_m as tm
+from tama_m.design_collection import _as_design_grid
+
 from tama_m.sampling_grid import NativeDesignField
 
 
@@ -17,25 +18,11 @@ def _make_cylindrical_design(*, center_r=0.75, size_r=0.8):
         air,
         dielectric,
     )
-    design = tm.DesignGrid(
-        material_grid=material_grid,
-        center=center,
-        size=size,
-        shape=shape,
-        background=air,
-        design_material=dielectric,
-        coordinate_system="cylindrical",
-    )
+    design = mp.Block(center=center, size=size, material=material_grid)
     simulation = mp.Simulation(
         cell_size=mp.Vector3(2.0, 0.0, 2.0),
         boundary_layers=[mp.PML(0.25)],
-        geometry=[
-            mp.Block(
-                center=center,
-                size=size,
-                material=material_grid,
-            )
-        ],
+        geometry=[design],
         dimensions=mp.CYLINDRICAL,
         m=1,
         resolution=10,
@@ -43,7 +30,7 @@ def _make_cylindrical_design(*, center_r=0.75, size_r=0.8):
         force_all_components=True,
         force_complex_fields=True,
     )
-    return simulation, design
+    return simulation, _as_design_grid(design, simulation)
 
 
 def test_native_cylindrical_plans_have_rz_signatures():
@@ -104,7 +91,9 @@ def test_native_cylindrical_design_may_touch_axis():
 
 def test_native_design_rejects_coordinate_system_mismatch():
     simulation, design = _make_cylindrical_design()
-    design.coordinate_system = "cartesian"
+    from dataclasses import replace
+
+    design = replace(design, is_cylindrical=False)
 
     with pytest.raises(ValueError, match="coordinate system"):
         NativeDesignField(simulation, mp.Ez, design)

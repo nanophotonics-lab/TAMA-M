@@ -12,13 +12,8 @@ def _problem(mirror):
     designs, geometry = [], []
     for x in (-0.3, 0.3):
         grid = mp.MaterialGrid(mp.Vector3(3, 3), low, high)
-        design = tm.DesignGrid(
-            grid,
-            mp.Vector3(x, 0),
-            mp.Vector3(0.3, 0.5),
-            (3, 3),
-            low,
-            high,
+        design = mp.Block(
+            center=mp.Vector3(x, 0), size=mp.Vector3(0.3, 0.5), material=grid
         )
         designs.append(design)
         geometry.append(mp.Block(center=design.center, size=design.size, material=grid))
@@ -33,7 +28,6 @@ def _problem(mirror):
         designs=designs,
         simulation=tm.SimulationSpec(
             cell_size=mp.Vector3(3, 3),
-            resolution=10,
             courant=0.25,
             boundary_layers=[mp.PML(0.3)],
             geometry=geometry,

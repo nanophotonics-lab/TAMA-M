@@ -1,15 +1,15 @@
 """Temporal and near-to-far targets share a forward and adjoint simulation."""
 
+from dataclasses import replace
 from unittest.mock import patch
 
 import autograd.numpy as npa
-from autograd import grad
 import meep as mp
 import numpy as np
 import pytest
 
 import tama_m as tm
-from tama_m import multi_tda_objective as multi_module
+from tama_m import broadband_tda_objective as multi_module
 from tama_m import near2far as far_module
 
 
@@ -17,10 +17,9 @@ def _problem(kind="field"):
     component = mp.Hz if kind == "magnetic" else mp.Ez
     low, high = mp.Medium(epsilon=1), mp.Medium(epsilon=3)
     grid = mp.MaterialGrid(mp.Vector3(3, 3), low, high)
-    design = tm.DesignGrid(grid, mp.Vector3(), mp.Vector3(0.4, 0.4), (3, 3), low, high)
+    design = mp.Block(size=mp.Vector3(0.4, 0.4), material=grid)
     simulation = tm.SimulationSpec(
         cell_size=mp.Vector3(3, 3),
-        dimensions=2,
         resolution=12,
         courant=0.25,
         boundary_layers=[mp.PML(0.4)],
@@ -36,7 +35,7 @@ def _problem(kind="field"):
     )
     positions = (mp.Vector3(0.7, -0.15), mp.Vector3(0.7, 0.15))
     if kind in ("field", "magnetic"):
-        temporal = tm.FieldRegionTarget(positions, component)
+        temporal = tm.FieldTarget(positions, component)
     elif kind == "flux":
         temporal = tm.FluxTarget(positions, mp.Vector3(1), (0.3, 0.3))
     else:
@@ -65,6 +64,151 @@ def _scalarize(values):
 
 
 @pytest.mark.mpi2
+@pytest.mark.parametrize(
+    "path, sign", [("single", 1), ("broadband", -1), ("blocked", 1), ("mixed", -1)]
+)
+def test_flux_region_matches_explicit_surface(path, sign):
+    _, far, common = _problem("flux")
+    center = mp.Vector3(0.7)
+    region = mp.FluxRegion(center=center, size=mp.Vector3(0, 0.5), weight=sign)
+    surface = tm.FluxTarget(positions=region)
+    points = [center + mp.Vector3(0, j / 12) for j in range(-3, 4)]
+    weights = np.array([0.5, 1, 1, 1, 1, 1, 0.5]) / 12
+    reference = tm.FluxTarget(points, normal=mp.Vector3(sign), spatial_weights=weights)
+    rho = np.linspace(0.3, 0.7, 9)
+
+    def evaluate(target):
+        if path == "single":
+            problem = tm.TDAObjective(target=target, **common)
+        else:
+            targets = (far, target) if path == "mixed" else (target,)
+            bands = (None, (1.1, 2.0)) if path == "mixed" else ((1.1, 2.0),)
+            problem = tm.BroadbandTDAObjective(
+                targets=targets,
+                wavelength_bands=bands,
+                kernel_length=31,
+                target_history_block_size=2 if path == "blocked" else None,
+                **common,
+            )
+        return problem.fom_and_grad(rho)
+
+    expected, expected_gradient = evaluate(reference)
+    value, gradient = evaluate(surface)
+    assert abs(expected) > 1e-8
+    assert np.linalg.norm(expected_gradient) > 1e-8
+    np.testing.assert_allclose(value, expected, rtol=1e-12, atol=0)
+    np.testing.assert_allclose(gradient, expected_gradient, rtol=1e-12, atol=1e-13)
+
+
+@pytest.mark.mpi2
+@pytest.mark.parametrize("path", ["point", "shared_bands", "far", "mixed"])
+def test_meep_volume_inputs_match_explicit_observations(path):
+    _, far, common = _problem()
+    center = mp.Vector3(0.7, 0.125)
+    far_center = mp.Vector3(2.5, 0.25)
+    far_volume = mp.Volume(center=far_center, size=mp.Vector3(0, 0.25))
+    field_volume = mp.Volume(center=center, size=mp.Vector3(0, 0.25))
+    offsets = [mp.Vector3(0, j / 24) for j in (-3, -1, 1, 3)]
+
+    def make_problem(regions):
+        if path in ("point", "shared_bands"):
+            point = tm.FieldTarget(
+                mp.Volume(center=center) if regions else center, mp.Ez
+            )
+            if path == "point":
+                return tm.TDAObjective(target=point, **common)
+            return tm.BroadbandTDAObjective(
+                targets=point if regions else (point, point),
+                wavelength_bands=((1.1, 1.4), (1.4, 2.0)),
+                kernel_length=31,
+                objective=lambda signals, dt: dt
+                * npa.sum(npa.abs(signals[0] + 0.3 * signals[1]) ** 2),
+                **common,
+            )
+        far_target = replace(
+            far,
+            near_regions=far.near_regions[0] if regions else far.near_regions,
+            far_points=far_volume if regions else [far_center + d for d in offsets],
+            component=(mp.Ez, mp.Hy),
+        )
+        if path == "far":
+            return tm.TDAObjective(target=far_target, **common)
+        field = tm.FieldTarget(
+            field_volume if regions else [center + d for d in offsets], mp.Ez
+        )
+
+        def coupled(signals, dt):
+            far_values, near_values = signals
+            assert far_values.shape == (4, 2, 2) and near_values.shape[1:] == (4,)
+            return (
+                npa.abs(
+                    far_values[0, 0, 0]
+                    + 0.25j * far_values[-1, 1, 1]
+                    + dt * npa.sum(near_values[:, 1])
+                )
+                ** 2
+            )
+
+        return tm.BroadbandTDAObjective(
+            targets=(far_target, field),
+            wavelength_bands=(None, (1.1, 2.0)),
+            kernel_length=31,
+            objective=coupled,
+            **common,
+        )
+
+    rho = np.linspace(0.3, 0.7, 9)
+    expected, expected_gradient = make_problem(False).fom_and_grad(rho)
+    problem = make_problem(True)
+    value, gradient = problem.fom_and_grad(rho)
+    assert abs(expected) > 1e-8 and np.linalg.norm(expected_gradient) > 1e-8
+    np.testing.assert_allclose(value, expected, rtol=1e-12)
+    np.testing.assert_allclose(gradient, expected_gradient, rtol=1e-12, atol=1e-13)
+    if path in ("shared_bands", "mixed"):
+        direction = np.arange(1, rho.size + 1, dtype=float)
+        direction /= np.linalg.norm(direction)
+        h = 1e-4
+        fd = (problem.fom(rho + h * direction) - problem.fom(rho - h * direction)) / (
+            2 * h
+        )
+        assert abs(fd) > 1e-8
+        np.testing.assert_allclose(gradient @ direction, fd, rtol=0.005)
+
+
+@pytest.mark.parametrize("mixed", (False, True))
+def test_joint_farfield_observations_match_directional_fd(mixed):
+    temporal, far, common = _problem()
+    far = replace(far, component=(mp.Hy, mp.Ez))
+    if mixed:
+        targets = (far, temporal)
+        filter_options = dict(wavelength_bands=(None, (1.1, 2.0)), kernel_length=31)
+    else:
+        targets = (far, replace(far, far_points=(mp.Vector3(2.75, -0.1),)))
+        filter_options = {}
+
+    def coupled(bands, dt):
+        first, second = bands
+        assert first.shape == (2, 2, 2)
+        # Retain phase, so channel order and the complex adjoint both matter.
+        amplitude = first[0, 0, 0] + 0.3j * first[1, 1, 1]
+        other = dt * npa.sum(second[:, 0]) if mixed else second[0, 1, 1]
+        return npa.abs(amplitude + (0.5 + 0.2j) * other) ** 2
+
+    problem = tm.BroadbandTDAObjective(
+        targets=targets, objective=coupled, **filter_options, **common
+    )
+    x = np.linspace(0.3, 0.7, 9)
+    direction = np.random.default_rng(284).normal(size=x.size)
+    direction /= np.linalg.norm(direction)
+    value, gradient = problem.fom_and_grad(x)
+    np.testing.assert_allclose(problem.fom(x), value, rtol=1e-11)
+    h = 1e-4
+    fd = (problem.fom(x + h * direction) - problem.fom(x - h * direction)) / (2 * h)
+    assert abs(fd) > 1e-8
+    np.testing.assert_allclose(gradient @ direction, fd, rtol=0.005, atol=1e-10)
+
+
+@pytest.mark.mpi2
 @pytest.mark.parametrize("mixed_targets", (False, True))
 def test_farfield_source_origin_keeps_precision_without_changing_stop_time(
     monkeypatch, mixed_targets
@@ -72,10 +216,9 @@ def test_farfield_source_origin_keeps_precision_without_changing_stop_time(
     temporal, far, common = _problem()
     common["t_final"] = 24.01
     if mixed_targets:
-        objective = tm.MultiTDAObjective(
+        objective = tm.BroadbandTDAObjective(
             targets=[temporal, far],
             wavelength_bands=[(1.1, 2.0), None],
-            weights=[1.0, 1.0],
             kernel_length=31,
             **common,
         )
@@ -87,14 +230,12 @@ def test_farfield_source_origin_keeps_precision_without_changing_stop_time(
     original_loop = module._run_native_adjoint_loop
     terminal_times = []
 
-    def sources(sim, monitors, targets, fields, fns, signals, coeffs, source_time, dt):
+    def sources(sim, monitors, targets, fields, covectors, source_time):
         precise, rounded = sim.meep_time(), sim.round_time()
         assert precise != rounded
         assert source_time == precise
         terminal_times.append(rounded)
-        return original_sources(
-            sim, monitors, targets, fields, fns, signals, coeffs, source_time, dt
-        )
+        return original_sources(sim, monitors, targets, fields, covectors, source_time)
 
     def adjoint_loop(*args, **kwargs):
         assert kwargs["actual_time"] == terminal_times[-1]
@@ -110,23 +251,32 @@ def test_farfield_source_origin_keeps_precision_without_changing_stop_time(
     np.testing.assert_allclose(objective.fom(x), value, rtol=1e-12)
 
 
+def _combined_energy(histories, dt, kind="field"):
+    trace, far = histories
+    if kind == "flux":
+        temporal_value = dt * npa.sum(trace)
+    elif kind == "eigenmode":
+        temporal_value = dt * npa.sum(npa.abs(trace) ** 2)
+    else:
+        temporal_value = 0.5 * dt * npa.sum(npa.abs(trace) ** 2)
+    return _scalarize((temporal_value, 0.5 * npa.sum(npa.abs(far[..., :3]) ** 2)))
+
+
 @pytest.mark.mpi2
 @pytest.mark.parametrize("kind", ["field", "magnetic", "flux", "eigenmode"])
 def test_mixed_targets_match_separate_nonlinear_objectives_and_fd(kind):
     mp.verbosity(0)
     temporal, far, common = _problem(kind)
-    mixed = tm.MultiTDAObjective(
+    mixed = tm.BroadbandTDAObjective(
         targets=[temporal, far],
         wavelength_bands=[(1.1, 2.0), None],
-        weights=[1.0, 1.0],
         kernel_length=31,
-        scalarization_fn=_scalarize,
+        objective=lambda histories, dt: _combined_energy(histories, dt, kind),
         **common,
     )
-    temporal_only = tm.MultiTDAObjective(
+    temporal_only = tm.BroadbandTDAObjective(
         targets=[temporal],
         wavelength_bands=[(1.1, 2.0)],
-        weights=[1.0],
         kernel_length=31,
         **common,
     )
@@ -139,9 +289,6 @@ def test_mixed_targets_match_separate_nonlinear_objectives_and_fd(kind):
     expected_gradient = (0.4 + 0.2 * far_value) * temporal_gradient + (
         0.6 + 0.2 * temporal_value
     ) * far_gradient
-    np.testing.assert_allclose(
-        mixed.last_band_objectives, expected_values, rtol=1e-11, atol=1e-13
-    )
     np.testing.assert_allclose(value, _scalarize(expected_values), rtol=1e-11)
     np.testing.assert_allclose(gradient, expected_gradient, rtol=0.005, atol=1e-8)
     direction = np.random.default_rng(813).normal(size=x.size)
@@ -170,12 +317,11 @@ def test_mixed_targets_match_separate_nonlinear_objectives_and_fd(kind):
 def test_mixed_targets_share_one_native_forward_and_adjoint_loop():
     mp.verbosity(0)
     temporal, far, common = _problem()
-    mixed = tm.MultiTDAObjective(
+    mixed = tm.BroadbandTDAObjective(
         targets=[temporal, far],
         wavelength_bands=[(1.1, 2.0), None],
-        weights=[1.0, 1.0],
         kernel_length=31,
-        scalarization_fn=_scalarize,
+        objective=_combined_energy,
         **common,
     )
     with (
@@ -217,10 +363,9 @@ def test_mixed_targets_use_the_active_process_group():
         far = tm.Near2FarTarget(
             far.near_regions, far.frequencies, (mp.Vector3(3 + group, 0.4),)
         )
-        mixed = tm.MultiTDAObjective(
+        mixed = tm.BroadbandTDAObjective(
             targets=[far, temporal],
             wavelength_bands=[None, (1.1, 2.0)],
-            weights=[1.0, 1.0],
             kernel_length=31,
             **common,
         )
@@ -240,31 +385,27 @@ def test_reversed_mixed_targets_keep_callbacks_and_scalarization_order():
     temporal, far, common = _problem()
     temporal_fn = lambda fields, dt: 1.3 * dt * npa.sum(npa.abs(fields) ** 2)
     far_fn = lambda fields, dt: npa.real((0.7 + 0.3j) * fields[0, 0, 2])
-    mixed = tm.MultiTDAObjective(
+    mixed = tm.BroadbandTDAObjective(
         targets=[far, temporal],
         wavelength_bands=[None, (1.1, 2.0)],
-        weights=[1.0, 1.0],
         kernel_length=31,
-        fom_fn=[far_fn, temporal_fn],
-        scalarization_fn=_scalarize,
+        objective=lambda band, dt: _scalarize(
+            (far_fn(band[0], dt), temporal_fn(band[1], dt))
+        ),
         **common,
     )
-    temporal_only = tm.MultiTDAObjective(
+    temporal_only = tm.BroadbandTDAObjective(
         targets=[temporal],
         wavelength_bands=[(1.1, 2.0)],
-        weights=[1.0],
         kernel_length=31,
-        fom_fn=temporal_fn,
+        objective=lambda histories, dt: temporal_fn(histories[0], dt),
         **common,
     )
-    far_only = tm.TDAObjective(target=far, fom_fn=far_fn, **common)
+    far_only = tm.TDAObjective(target=far, objective=far_fn, **common)
     x = np.random.default_rng(812).uniform(0.25, 0.75, 9)
     temporal_value, temporal_gradient = temporal_only.fom_and_grad(x)
     far_value, far_gradient = far_only.fom_and_grad(x)
     value, gradient = mixed.fom_and_grad(x)
-    np.testing.assert_allclose(
-        mixed.last_band_objectives, [far_value, temporal_value], rtol=1e-11, atol=1e-13
-    )
     np.testing.assert_allclose(
         value, _scalarize([far_value, temporal_value]), rtol=1e-11
     )
@@ -278,12 +419,11 @@ def test_sparse_mixed_targets_keep_value_and_gradient_endpoints_equal():
     mp.verbosity(0)
     temporal, far, common = _problem()
     common.update(t_final=23.98, sampling_interval=3)
-    mixed = tm.MultiTDAObjective(
+    mixed = tm.BroadbandTDAObjective(
         targets=[temporal, far],
         wavelength_bands=[(1.1, 2.0), None],
-        weights=[1.0, 1.0],
         kernel_length=31,
-        scalarization_fn=_scalarize,
+        objective=_combined_energy,
         **common,
     )
     x = np.random.default_rng(812).uniform(0.25, 0.75, 9)
@@ -299,54 +439,29 @@ def test_sparse_mixed_targets_keep_value_and_gradient_endpoints_equal():
 
 
 @pytest.mark.mpi2
-@pytest.mark.parametrize("failure", ["value", "signal", "scalarization"])
 @pytest.mark.parametrize("mixed_targets", [True, False])
-def test_far_callbacks_fail_collectively(failure, mixed_targets):
+def test_far_callbacks_fail_collectively(mixed_targets):
     if mp.count_processors() != 2:
         pytest.skip("requires exactly two MPI ranks")
-    mp.verbosity(0)
     temporal, far, common = _problem()
 
-    def far_fn(fields, dt):
-        if failure == "value" and mp.my_rank() == 0:
-            return np.nan
-        return 0.5 * npa.sum(npa.abs(fields[..., :3]) ** 2)
-
-    def far_signal(fields, dt):
+    def objective(histories, dt):
         if mp.my_rank() == 0:
-            raise ValueError("rank-local manual covector failure")
-        signal = np.zeros_like(fields)
-        signal[..., :3] = np.conjugate(fields[..., :3]) / dt
-        return signal
-
-    def scalarize(values):
-        if mp.my_rank() == 0:
-            raise ValueError("rank-local scalarization failure")
-        return npa.sum(values)
+            raise ValueError("rank-local objective failure")
+        return npa.sum(npa.abs(histories[-1]) ** 2)
 
     options = (
         dict(
             targets=[temporal, far],
             wavelength_bands=[(1.1, 2.0), None],
-            weights=[1.0, 1.0],
             kernel_length=31,
-            fom_fn=[None, far_fn],
         )
         if mixed_targets
-        else dict(targets=[far], fom_fn=[far_fn])
+        else dict(targets=[far])
     )
-    mixed = tm.MultiTDAObjective(
-        **options,
-        adjoint_signal_fn=(
-            ([None, far_signal] if mixed_targets else [far_signal])
-            if failure == "signal"
-            else None
-        ),
-        scalarization_fn=scalarize if failure == "scalarization" else None,
-        **common,
-    )
+    mixed = tm.BroadbandTDAObjective(objective=objective, **options, **common)
     with pytest.raises((ValueError, RuntimeError)):
-        mixed.evaluate(np.linspace(0.25, 0.75, 9), need_gradient=failure == "signal")
+        mixed.fom(np.linspace(0.25, 0.75, 9))
 
 
 @pytest.mark.parametrize(
@@ -354,8 +469,6 @@ def test_far_callbacks_fail_collectively(failure, mixed_targets):
     [
         ("bands_length", "wavelength_bands"),
         ("far_band", "None"),
-        ("weights_length", "weights"),
-        ("far_weight", "unit filter weights"),
         ("adaptive", "adaptive chunk balancing"),
         ("frequency", "near-to-far target frequency"),
         ("factory", "direct simulation"),
@@ -366,17 +479,12 @@ def test_mixed_target_configuration_guards(invalid, message):
     options.update(
         targets=[temporal, far],
         wavelength_bands=[(1.5, 2.0), None],
-        weights=[1.0, 1.0],
         kernel_length=31,
     )
     if invalid == "bands_length":
         options["wavelength_bands"] = [(1.5, 2.0)]
     elif invalid == "far_band":
         options["wavelength_bands"][1] = (1.5, 2.0)
-    elif invalid == "weights_length":
-        options["weights"] = [1.0]
-    elif invalid == "far_weight":
-        options["weights"][1] = 0.5
     elif invalid == "adaptive":
         options["chunk_balancer"] = tm.AdaptiveAdjointChunkBalancer()
     elif invalid == "frequency":
@@ -385,33 +493,7 @@ def test_mixed_target_configuration_guards(invalid, message):
         simulation = options.pop("simulation")
         options["sim_factory"] = lambda sources=None: simulation.make(sources)
     with pytest.raises(ValueError, match=message):
-        tm.MultiTDAObjective(**options)
-
-
-def test_mixed_manual_covectors_keep_temporal_and_spectral_dt_contract():
-    mp.verbosity(0)
-    temporal, far, common = _problem()
-    callbacks = [
-        lambda fields, dt: 0.7 * dt * npa.sum(npa.abs(fields) ** 2),
-        lambda fields, dt: npa.real((0.7 + 0.3j) * fields[0, 0, 2]),
-    ]
-    mixed = tm.MultiTDAObjective(
-        targets=[temporal, far],
-        wavelength_bands=[(1.1, 2.0), None],
-        weights=[1.0, 1.0],
-        kernel_length=31,
-        fom_fn=callbacks,
-        scalarization_fn=_scalarize,
-        **common,
-    )
-    x = np.linspace(0.25, 0.75, 9)
-    automatic = mixed.fom_and_grad(x)
-    mixed.adjoint_signal_fn = [
-        lambda fields, dt, fn=fn: grad(fn, 0)(fields, dt) / dt for fn in callbacks
-    ]
-    manual = mixed.fom_and_grad(x)
-    np.testing.assert_allclose(manual[0], automatic[0], rtol=1e-13)
-    np.testing.assert_allclose(manual[1], automatic[1], rtol=1e-12, atol=1e-14)
+        tm.BroadbandTDAObjective(**options)
 
 
 @pytest.mark.mpi2
@@ -421,12 +503,11 @@ def test_mixed_distributed_magnetic_and_electric_histories_match_fd(include_elec
     magnetic, far, common = _problem("magnetic")
     targets, bands = [magnetic, far], [(1.1, 2.0), None]
     if include_electric:
-        targets.append(tm.FieldRegionTarget(magnetic.positions, mp.Ey))
+        targets.append(tm.FieldTarget(magnetic.positions, mp.Ey))
         bands.append((1.2, 1.8))
-    mixed = tm.MultiTDAObjective(
+    mixed = tm.BroadbandTDAObjective(
         targets=targets,
         wavelength_bands=bands,
-        weights=[1.0] * len(targets),
         kernel_length=31,
         target_history_block_size=1,
         **common,
@@ -463,19 +544,15 @@ def test_mixed_three_dimensional_averaged_tensor_regions_with_mirror_match_fd():
         grid = mp.MaterialGrid(
             mp.Vector3(2, 2, 2), low, high, beta=4, do_averaging=True
         )
-        design = tm.DesignGrid(
-            grid, center, mp.Vector3(0.35, 0.5, 0.5), (2, 2, 2), low, high
-        )
+        design = mp.Block(center=center, size=mp.Vector3(0.35, 0.5, 0.5), material=grid)
         designs.append(design)
         geometry.append(mp.Block(center=center, size=design.size, material=grid))
     simulation = tm.SimulationSpec(
         cell_size=mp.Vector3(3, 2.5, 2.5),
-        dimensions=3,
         resolution=8,
         courant=0.15,
         boundary_layers=[mp.PML(0.375)],
         geometry=geometry,
-        eps_averaging=True,
         symmetries=[mp.Mirror(mp.Y)],
         sources=[
             mp.Source(
@@ -485,7 +562,7 @@ def test_mixed_three_dimensional_averaged_tensor_regions_with_mirror_match_fd():
             )
         ],
     )
-    temporal = tm.FieldRegionTarget(
+    temporal = tm.FieldTarget(
         (mp.Vector3(0.7, -0.15, 0.2), mp.Vector3(0.7, 0.15, 0.2)), mp.Ez
     )
     far = tm.Near2FarTarget(
@@ -493,14 +570,13 @@ def test_mixed_three_dimensional_averaged_tensor_regions_with_mirror_match_fd():
         (0.65, 0.75),
         (mp.Vector3(3, 0.4, 0.2),),
     )
-    mixed = tm.MultiTDAObjective(
+    mixed = tm.BroadbandTDAObjective(
         designs=designs,
         simulation=simulation,
         targets=[temporal, far],
         wavelength_bands=[(1.1, 2.0), None],
-        weights=[1.0, 1.0],
         kernel_length=31,
-        scalarization_fn=_scalarize,
+        objective=_combined_energy,
         t_final=20,
         chunk_balancer=None,
     )

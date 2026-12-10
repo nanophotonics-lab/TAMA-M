@@ -2,7 +2,7 @@
 // $CXX -std=c++17 -I"$CONDA_PREFIX/include" tests/native/test_material_tensor.cpp \
 //   -L"$CONDA_PREFIX/lib" -Wl,-rpath,"$CONDA_PREFIX/lib" -lmeep -lctlgeom \
 //   -o /tmp/tama-material-tensor-test && /tmp/tama-material-tensor-test
-#include "../../native/meep/material_tensor.hpp"
+#include "../../native/material_tensor.hpp"
 
 #include <cassert>
 #include <iostream>

@@ -7,7 +7,7 @@ import pytest
 from scipy.signal import fftconvolve
 
 import tama_m as tm
-from tama_m.multi_tda_objective import (
+from tama_m.broadband_tda_objective import (
     temporal_convolve_signal,
     temporal_convolve_signal_transpose,
 )
@@ -30,11 +30,9 @@ def make_objective(
         x = 0.0 if duplicate else 0.3 * band
         positions = (mp.Vector3(x, -0.1), mp.Vector3(x, 0.1))
         if kind == "point":
-            target = tm.PointTarget(positions[0], mp.Ez)
+            target = tm.FieldTarget(positions[0], mp.Ez)
         elif kind == "region":
-            target = tm.FieldRegionTarget(
-                positions, mp.Ez, sample_shape=(1, 2), spatial_weights=(0.4, 0.6)
-            )
+            target = tm.FieldTarget(positions, mp.Ez, sample_shape=(1, 2))
         elif kind == "flux":
             target = tm.FluxTarget(
                 positions, normal=mp.Vector3(-1.0), spatial_weights=(0.4, 0.6)
@@ -52,14 +50,13 @@ def make_objective(
                 },
             )
         targets.append(target)
-    obj = tm.MultiTDAObjective(
+    obj = tm.BroadbandTDAObjective(
         update_design=lambda _: None,
         sim_factory=lambda sources=None: None,
         targets=targets,
         t_final=0.9,
         dt=dt,
         wavelength_bands=[(0.4, 0.5), (0.5, 0.6)][:count],
-        weights=[1.0, 0.8][:count],
         kernel_length=length,
         chunk_balancer=None,
         **kwargs,
@@ -69,7 +66,6 @@ def make_objective(
     obj.kernels = [
         rng.normal(size=length) + 0.2j * rng.normal(size=length) for _ in targets
     ]
-    obj.weighted_kernels = [w * k for w, k in zip(obj.weights, obj.kernels)]
     if kind == "eigenmode":
         obj._reference_mode_fields = tuple(t.reference_mode_fields for t in targets)
     return obj
@@ -83,7 +79,7 @@ def history(obj, *, unique=False):
 
 def direct_filtered(obj, raw):
     bands = []
-    for channels, kernel in zip(obj._target_slices, obj.weighted_kernels):
+    for channels, kernel in zip(obj._target_slices, obj.kernels):
         full = obj.dt * fftconvolve(
             raw[:, channels], kernel[:, None], mode="full", axes=0
         )
@@ -143,9 +139,8 @@ def evaluate_history(obj, raw):
     bands, filtered_q = obj._band_fom_values_and_adjoint_signals(
         filtered, need_gradient=True
     )
-    value, coefficients, _ = obj._evaluate_scalarization(bands, need_gradient=True)
-    q = obj._filter_transpose_adjoint_signals(filtered_q, coefficients)
-    return bands, value, q
+    q = obj._filter_transpose_adjoint_signals(filtered_q)
+    return bands, np.sum(bands), q
 
 
 def assert_directional_fd(value_fn, raw, q, dt):
@@ -182,9 +177,6 @@ def test_public_full_filter_preserves_primitive_dtype_and_values(dtype, complex_
     obj = make_objective("point")
     if not complex_kernel:
         obj.kernels = [kernel.real for kernel in obj.kernels]
-        obj.weighted_kernels = [
-            weight * kernel for weight, kernel in zip(obj.weights, obj.kernels)
-        ]
     values = np.arange(18).reshape(9, 2)
     raw = (values % 3 == 0).astype(dtype) if dtype == np.bool_ else values.astype(dtype)
     if np.issubdtype(dtype, np.complexfloating):
@@ -192,7 +184,7 @@ def test_public_full_filter_preserves_primitive_dtype_and_values(dtype, complex_
     expected = np.concatenate(
         [
             temporal_convolve_signal(raw[:, channels], kernel, obj.dt)
-            for channels, kernel in zip(obj._target_slices, obj.weighted_kernels)
+            for channels, kernel in zip(obj._target_slices, obj.kernels)
         ],
         axis=1,
     )
@@ -203,10 +195,8 @@ def test_public_full_filter_preserves_primitive_dtype_and_values(dtype, complex_
 
 @pytest.mark.parametrize("kind", ["point", "region", "flux", "eigenmode"])
 @pytest.mark.parametrize("length", [1, 4, 5, 13])
-def test_ordinary_values_and_complex_scalarized_pullback(kind, length):
-    obj = make_objective(
-        kind, length, scalarization_fn=lambda v: v[0] + 0.4 * v[1] ** 2
-    )
+def test_builtin_values_and_complex_pullback(kind, length):
+    obj = make_objective(kind, length)
     raw = history(obj)
     expected = direct_filtered(obj, raw)
     filtered = obj._distributed_filter_monitor_signals(raw)
@@ -227,16 +217,26 @@ def test_ordinary_values_and_complex_scalarized_pullback(kind, length):
 def test_custom_callback_receives_full_support_and_preserves_sample_shape(kind):
     observed = []
 
-    def fom(values, dt):
-        observed.append(values.shape)
-        return dt * npa.sum(npa.abs(values) ** 4)
+    def objective(bands, dt):
+        a, b = bands
+        observed.extend((a.shape, b.shape))
+        return dt * npa.sum(npa.abs(a + 0.4 * b) ** 4)
 
-    obj = make_objective(kind, fom_fn=(fom, None))
+    obj = make_objective(kind, objective=objective)
     raw = history(obj)
-    _, _, q = evaluate_history(obj, raw)
+
+    def evaluate(raw, need_gradient):
+        filtered = obj._joint_filtered_histories(raw, modal=False)
+        value, covector, _ = obj._joint_observation_pullbacks(
+            filtered, False, (), need_gradient
+        )
+        return value, covector
+
+    _, filtered_q = evaluate(raw, True)
+    q = obj._filter_transpose_adjoint_signals(filtered_q)
     expected = (13, 1, 2) if kind == "region" else (12,)
     assert observed and all(shape == expected for shape in observed)
-    assert_directional_fd(lambda x: evaluate_history(obj, x)[1], raw, q, obj.dt)
+    assert_directional_fd(lambda x: evaluate(x, False)[0], raw, q, obj.dt)
 
 
 @pytest.mark.parametrize("kind", ["region", "flux"])
@@ -245,8 +245,7 @@ def test_shared_monitor_channels_sum_full_pullbacks(kind):
     assert obj._uses_deduplicated_monitors
     unique = history(obj, unique=True)
     logical = unique[:, obj._flat_to_monitor_indices]
-    bands, _, logical_q = evaluate_history(obj, logical)
-    _, coefficients, _ = obj._evaluate_scalarization(bands, need_gradient=True)
+    _, _, logical_q = evaluate_history(obj, logical)
     actual = obj._distributed_deduplicated_band_objectives(unique)
     np.testing.assert_allclose(
         actual,
@@ -254,7 +253,7 @@ def test_shared_monitor_channels_sum_full_pullbacks(kind):
         rtol=2e-13,
         atol=2e-13,
     )
-    q = obj._distributed_deduplicated_adjoint_signals(unique, coefficients)
+    q = obj._distributed_deduplicated_adjoint_signals(unique)
     expected_q = np.zeros_like(unique)
     for column, monitor in enumerate(obj._flat_to_monitor_indices):
         expected_q[:, monitor] += logical_q[:, column]
@@ -262,7 +261,7 @@ def test_shared_monitor_channels_sum_full_pullbacks(kind):
 
     def value(x):
         values = obj._distributed_deduplicated_band_objectives(x)
-        return obj._evaluate_scalarization(values, need_gradient=False)[0]
+        return np.sum(values)
 
     assert_directional_fd(value, unique, q, obj.dt)
 
@@ -279,7 +278,7 @@ def test_streaming_eigenmode_full_support_and_overlap_pullback(length, count):
             * fftconvolve(
                 raw[:, 2 * band : 2 * band + 2], kernel[:, None], mode="full", axes=0
             )
-            for band, kernel in enumerate(obj.weighted_kernels)
+            for band, kernel in enumerate(obj.kernels)
         ],
         axis=1,
     )
@@ -291,24 +290,22 @@ def test_streaming_eigenmode_full_support_and_overlap_pullback(length, count):
     np.testing.assert_allclose(
         values, obj.dt * np.sum(np.abs(modal) ** 2, axis=0), rtol=2e-13, atol=2e-13
     )
-    coefficients = np.asarray([1.0, -0.4][:count])
-    q = obj._filter_transpose_eigenmode_overlap_covectors(filtered_q, coefficients)
+    q = obj._filter_transpose_eigenmode_overlap_covectors(filtered_q)
     expected_q = np.stack(
         [
             np.conj(
                 temporal_convolve_signal_transpose(
-                    np.conj(filtered_q[:, band, :] * coefficients[band]), kernel, obj.dt
+                    np.conj(filtered_q[:, band, :]), kernel, obj.dt
                 )
             )
-            for band, kernel in enumerate(obj.weighted_kernels)
+            for band, kernel in enumerate(obj.kernels)
         ],
         axis=1,
     )
     assert q.shape == (len(raw), count, 2)
     np.testing.assert_allclose(q, expected_q, rtol=2e-13, atol=2e-13)
     assert_directional_fd(
-        lambda x: np.dot(
-            coefficients,
+        lambda x: np.sum(
             obj._eigenmode_fom_values_and_overlap_covectors(x, need_gradient=False)[0],
         ),
         raw,
@@ -355,8 +352,7 @@ def test_distributed_builtin_blocks_and_empty_owned_partitions(kind, replicated)
     )
     obj.last_target_history_layout = {}
     logical = unique[:, obj._flat_to_monitor_indices]
-    bands, _, logical_q = evaluate_history(obj, logical)
-    _, coefficients, _ = obj._evaluate_scalarization(bands, need_gradient=True)
+    _, _, logical_q = evaluate_history(obj, logical)
     expected = direct_values(obj, direct_filtered(obj, logical))
     np.testing.assert_allclose(
         obj._distributed_builtin_band_objectives(layout),
@@ -367,7 +363,7 @@ def test_distributed_builtin_blocks_and_empty_owned_partitions(kind, replicated)
     expected_q = np.zeros_like(unique)
     for column, monitor in enumerate(obj._flat_to_monitor_indices):
         expected_q[:, monitor] += logical_q[:, column]
-    actual_q = obj._distributed_builtin_adjoint_histories(layout, coefficients)
+    actual_q = obj._distributed_builtin_adjoint_histories(layout)
     for values, indices in zip(actual_q, stored):
         assert values.shape == (len(unique), len(indices))
         np.testing.assert_allclose(

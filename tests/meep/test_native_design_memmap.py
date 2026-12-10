@@ -1,3 +1,5 @@
+from types import SimpleNamespace
+
 import numpy as np
 import pytest
 
@@ -36,7 +38,7 @@ def test_discard_memmap_pages_flushes_before_madvise(monkeypatch):
 
     released = native_design._discard_memmap_resident_pages(
         history,
-        "/unused/history.dat",
+        None,
     )
 
     assert released is True
@@ -60,12 +62,6 @@ def test_discard_memmap_pages_falls_back_to_posix_fadvise(monkeypatch):
     mapping = _FakeMapping(OSError("unsupported advice"))
     history = _FakeHistory(mapping)
     calls = []
-    monkeypatch.setattr(native_design.os, "open", lambda path, flags: 17)
-    monkeypatch.setattr(
-        native_design.os,
-        "close",
-        lambda descriptor: calls.append(("close", descriptor)),
-    )
     monkeypatch.setattr(
         native_design.os,
         "posix_fadvise",
@@ -76,7 +72,7 @@ def test_discard_memmap_pages_falls_back_to_posix_fadvise(monkeypatch):
 
     released = native_design._discard_memmap_resident_pages(
         history,
-        "/history.dat",
+        SimpleNamespace(fileno=lambda: 17),
     )
 
     assert released is True
@@ -84,7 +80,6 @@ def test_discard_memmap_pages_falls_back_to_posix_fadvise(monkeypatch):
     assert mapping.calls == [123]
     assert calls == [
         ("fadvise", 17, 0, 0, 456),
-        ("close", 17),
     ]
 
 
@@ -95,27 +90,26 @@ def test_discard_memmap_pages_is_noop_when_platform_has_no_advice(monkeypatch):
 
     released = native_design._discard_memmap_resident_pages(
         history,
-        "/history.dat",
+        None,
     )
 
     assert released is False
     assert history.flush_count == 1
 
 
-def test_finish_forward_preserves_memmap_values_after_discard(tmp_path):
-    path = tmp_path / "history.dat"
-    history = np.memmap(path, mode="w+", dtype=np.float64, shape=(8, 5))
+def test_finish_forward_preserves_memmap_values_after_discard():
+    history, file = native_design._make_history_memmap((8, 5), np.float64)
     expected = np.arange(history.size, dtype=np.float64).reshape(history.shape)
     history[:] = expected
     owner = native_design._NativeDesignHistorySet(
         design=None,
         components=(1,),
         history_dtype=np.float64,
-        make_history_memmap=lambda shape: (history, str(path)),
+        make_history_memmap=lambda shape: (history, file),
     )
     owner.states[1] = {
         "array": history,
-        "path": str(path),
+        "file": file,
         "width": 3,
         "signature": np.empty((0, 2), dtype=np.int64),
     }
@@ -124,17 +118,15 @@ def test_finish_forward_preserves_memmap_values_after_discard(tmp_path):
 
     np.testing.assert_array_equal(result, expected[:6, :3])
     np.testing.assert_array_equal(
-        np.memmap(path, mode="r", dtype=np.float64, shape=(8, 5)),
+        np.memmap(file, mode="r", dtype=np.float64, shape=(8, 5)),
         expected,
     )
     del result
     owner.cleanup_memmaps()
-    assert not path.exists()
+    assert file.closed
 
 
 def test_material_plan_transfer_checks_fields_and_signature(monkeypatch):
-    from types import SimpleNamespace
-
     from tama_m.sampling_grid import NativeDesignField
 
     class Simulation:

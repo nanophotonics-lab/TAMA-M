@@ -1,3 +1,5 @@
+from autograd import tensor_jacobian_product
+import meep.adjoint as mpa
 import numpy as np
 import pytest
 
@@ -114,13 +116,13 @@ def test_filtered_projection_vjp_matches_directional_finite_difference():
     }
 
     filtered = tm.periodic_conic_filter(weights, **settings)
-    projected = tm.tanh_projection(filtered, beta=5.0, eta=0.47)
+    projected = mpa.tanh_projection(filtered, beta=5.0, eta=0.47)
     projected_cotangent = projected - target
-    filtered_cotangent = tm.tanh_projection_vjp(
+    filtered_cotangent = tensor_jacobian_product(mpa.tanh_projection, 0)(
         filtered,
+        5.0,
+        0.47,
         projected_cotangent,
-        beta=5.0,
-        eta=0.47,
     )
     gradient = tm.periodic_conic_filter_vjp(
         filtered_cotangent,
@@ -129,7 +131,7 @@ def test_filtered_projection_vjp_matches_directional_finite_difference():
 
     def objective(candidate):
         candidate = tm.periodic_conic_filter(candidate, **settings)
-        candidate = tm.tanh_projection(candidate, beta=5.0, eta=0.47)
+        candidate = mpa.tanh_projection(candidate, beta=5.0, eta=0.47)
         return 0.5 * np.sum((candidate - target) ** 2)
 
     step = 1e-6
@@ -141,21 +143,6 @@ def test_filtered_projection_vjp_matches_directional_finite_difference():
         finite_difference,
         rel=2e-9,
         abs=2e-10,
-    )
-
-
-@pytest.mark.parametrize("beta", (0.0, np.nextafter(0.0, 1.0)))
-def test_zero_or_numerically_tiny_beta_projection_and_vjp_are_identity(beta):
-    weights = np.linspace(0.1, 0.9, 12).reshape(3, 4)
-    cotangent = np.linspace(-1.0, 1.0, 12).reshape(3, 4)
-
-    np.testing.assert_array_equal(
-        tm.tanh_projection(weights, beta=beta),
-        weights,
-    )
-    np.testing.assert_array_equal(
-        tm.tanh_projection_vjp(weights, cotangent, beta=beta),
-        cotangent,
     )
 
 
@@ -177,16 +164,6 @@ def test_zero_or_numerically_tiny_beta_projection_and_vjp_are_identity(beta):
                 spacing=(1.0,),
             ),
             "one entry per array axis",
-        ),
-        (
-            lambda: tm.tanh_projection(np.zeros((2, 2)), beta=-1.0),
-            "beta",
-        ),
-        (
-            lambda: tm.tanh_projection_vjp(
-                np.zeros((2, 2)), np.zeros((3, 2)), beta=1.0
-            ),
-            "weights.shape",
         ),
     ],
 )

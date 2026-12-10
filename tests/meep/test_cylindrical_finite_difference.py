@@ -1,3 +1,4 @@
+from _objective_test_helpers import custom_make_spec
 import meep as mp
 import numpy as np
 import pytest
@@ -10,13 +11,16 @@ def _make_cylindrical_problem(
     m,
     objective_kind="tda",
     axis_design=False,
-    reuse_simulation=False,
+    custom_make=False,
     sampling_interval=1,
     target_component=None,
     target_radius=None,
     regional_target=False,
     surface_target=None,
     surface_normal="z",
+    meep_region=False,
+    target_override=None,
+    objective=None,
 ):
     resolution = 10
     air = mp.Medium(epsilon=1.0)
@@ -29,15 +33,7 @@ def _make_cylindrical_problem(
         air,
         dielectric,
     )
-    design = tm.DesignGrid(
-        material_grid=material_grid,
-        center=center,
-        size=size,
-        shape=shape,
-        background=air,
-        design_material=dielectric,
-        coordinate_system="cylindrical",
-    )
+    design = mp.Block(center=center, size=size, material=material_grid)
 
     if m == 0:
         component = mp.Ep if target_component is None else target_component
@@ -90,20 +86,16 @@ def _make_cylindrical_problem(
             mp.PML(0.4, direction=mp.R),
             mp.PML(0.4, direction=mp.Z),
         ],
-        geometry=[
-            mp.Block(
-                center=center,
-                size=size,
-                material=material_grid,
-            )
-        ],
+        geometry=[design],
         sources=sources,
         resolution=resolution,
         dimensions=mp.CYLINDRICAL,
         m=m,
         eps_averaging=False,
     )
-    if surface_target is not None:
+    if target_override is not None:
+        target = target_override
+    elif surface_target is not None:
         if surface_normal == "z":
             normal = mp.Vector3(0.0, 0.0, 1.0)
             positions = (
@@ -153,38 +145,56 @@ def _make_cylindrical_problem(
                 reference_m=m,
             )
     elif regional_target:
-        target = tm.FieldRegionTarget(
+        target = tm.FieldTarget(
             positions=(
                 target_position + mp.Vector3(-0.08, 0.0, -0.06),
                 target_position + mp.Vector3(0.07, 0.0, 0.05),
             ),
             component=component,
             sample_shape=(2,),
-            spatial_weights=(0.7, 1.3),
         )
     else:
-        target = tm.PointTarget(
-            position=target_position,
+        target = tm.FieldTarget(
+            positions=target_position,
             component=component,
         )
+    if meep_region:
+        from meep.adjoint import DesignRegion
+
+        design = DesignRegion(material_grid, volume=mp.Volume(center=center, size=size))
+    if custom_make:
+        custom_make_spec(simulation)
     common = dict(
         design=design,
         simulation=simulation,
+        objective=objective,
         t_final=12.0,
         dt=0.5 / resolution,
         sampling_interval=sampling_interval,
-        reuse_simulation=reuse_simulation,
     )
     if objective_kind == "tda":
         return tm.TDAObjective(target=target, **common)
-    return tm.MultiTDAObjective(
+    return tm.BroadbandTDAObjective(
         targets=[target],
         wavelength_bands=[(0.9, 2.0)],
-        weights=[1.0],
         kernel_length=31,
-        pixel_chunk=3,
         **common,
     )
+
+
+@pytest.mark.parametrize("objective_kind", ["tda", "multi"], ids=["tda", "broadband"])
+def test_cylindrical_meep_design_region_matches_geometry_block(objective_kind):
+    reference = _make_cylindrical_problem(m=1, objective_kind=objective_kind)
+    from_meep = _make_cylindrical_problem(
+        m=1, objective_kind=objective_kind, meep_region=True
+    )
+    rho = np.linspace(0.25, 0.75, 9)
+    value, gradient = reference.fom_and_grad(rho)
+    meep_value, meep_gradient = from_meep.fom_and_grad(rho)
+    assert from_meep._design.is_cylindrical and from_meep._design.shape == (3, 3)
+    assert np.linalg.norm(gradient) > 1e-8
+    assert meep_value == pytest.approx(value, rel=1e-12)
+    np.testing.assert_allclose(meep_gradient, gradient, rtol=1e-12, atol=1e-14)
 
 
 def _directional_derivatives(objective):
@@ -230,7 +240,7 @@ def test_cylindrical_m_zero_axis_design_matches_two_step_fd(
         m=0,
         axis_design=True,
         target_component=component,
-        reuse_simulation=reuse,
+        custom_make=not reuse,
     )
     weights = np.linspace(0.25, 0.75, 9)
     # Perturb only the innermost radial row to expose missing axis contributions.
@@ -240,7 +250,10 @@ def test_cylindrical_m_zero_axis_design_matches_two_step_fd(
     direction /= np.linalg.norm(direction)
     value, gradient = objective.fom_and_grad(weights)
     differences = [
-        (objective.fom(weights + h * direction) - objective.fom(weights - h * direction))
+        (
+            objective.fom(weights + h * direction)
+            - objective.fom(weights - h * direction)
+        )
         / (2 * h)
         for h in (2e-4, 1e-4)
     ]
@@ -297,7 +310,7 @@ def test_cylindrical_field_region_matches_directional_fd(objective_kind):
         "surface_target",
         "surface_normal",
         "m",
-        "reuse_simulation",
+        "custom_make",
     ),
     [
         ("tda", "flux", "z", 1, False),
@@ -311,14 +324,14 @@ def test_cylindrical_surface_targets_match_directional_fd(
     surface_target,
     surface_normal,
     m,
-    reuse_simulation,
+    custom_make,
 ):
     mp.verbosity(0)
     objective = _make_cylindrical_problem(
         m=m,
         objective_kind=objective_kind,
         axis_design=m != 0,
-        reuse_simulation=reuse_simulation,
+        custom_make=custom_make,
         surface_target=surface_target,
         surface_normal=surface_normal,
     )
@@ -502,6 +515,7 @@ def test_cylindrical_reuse_matches_two_simulation_path(
     mp.verbosity(0)
     design = np.linspace(0.25, 0.75, 9)
     separate = _make_cylindrical_problem(
+        custom_make=True,
         m=m,
         objective_kind=objective_kind,
         axis_design=True,
@@ -512,7 +526,6 @@ def test_cylindrical_reuse_matches_two_simulation_path(
         m=m,
         objective_kind=objective_kind,
         axis_design=True,
-        reuse_simulation=True,
         target_component=target_component,
         target_radius=target_radius,
     )
@@ -552,8 +565,8 @@ def test_cylindrical_m_zero_reuse_preserves_complex_fields(
         target_component=mp.Er,
         surface_target=surface_target,
     )
-    separate = _make_cylindrical_problem(**common)
-    reused = _make_cylindrical_problem(**common, reuse_simulation=True)
+    separate = _make_cylindrical_problem(**common, custom_make=True)
+    reused = _make_cylindrical_problem(**common)
     design = np.linspace(0.25, 0.75, 9)
     separate_fom, separate_gradient = separate.fom_and_grad(design)
     reused_fom, reused_gradient = reused.fom_and_grad(design)

@@ -25,11 +25,12 @@ def test_import_without_meep():
         assert not {'tama', 'tama_meep', 'tama_meep_native'} & sys.modules.keys()
         assert not {'meep', 'numpy'} & sys.modules.keys()
         assert 'TDAObjective' in dir(tama_m)
+        assert tama_m.native_sampler_available() is False
         assert not hasattr(tama_m, 'get_backend')
         assert 'get_backend' not in tama_m.__all__
         assert importlib.util.find_spec('tama_m.backends') is None
         try:
-            tama_m.PointTarget
+            tama_m.FieldTarget
         except ModuleNotFoundError as exc:
             assert exc.name == 'meep', exc
             assert 'requires pymeep' in str(exc), exc
@@ -41,7 +42,7 @@ def test_import_without_meep():
             pass
         else:
             raise AssertionError('unknown attribute must fail')
-        assert callable(tama_m.tanh_projection)
+        assert callable(tama_m.periodic_conic_filter)
         assert 'meep' not in sys.modules
         assert not {'tama', 'tama_meep', 'tama_meep_native'} & sys.modules.keys()
     """)
@@ -60,7 +61,7 @@ def test_unrelated_dependency_error_is_not_hidden():
         sys.meta_path.insert(0, BlockNumpy())
         import tama_m
         try:
-            tama_m.tanh_projection
+            tama_m.periodic_conic_filter
         except ModuleNotFoundError as exc:
             assert exc.name == 'numpy'
             assert str(exc) == 'original dependency failure'
@@ -81,6 +82,8 @@ def test_native_sampler_import_guard_raises_clear_missing_extension_error():
                     raise ModuleNotFoundError('unavailable extension', name=fullname)
 
         sys.meta_path.insert(0, BlockNative())
+        import tama_m
+        assert tama_m.native_sampler_available() is False
         try:
             importlib.import_module('tama_m.native_sampler')
         except ImportError as exc:

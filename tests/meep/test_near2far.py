@@ -1,5 +1,8 @@
 """Discrete-frequency far fields and their TAMA time-domain adjoint."""
 
+from dataclasses import replace
+from functools import partial
+
 import autograd.numpy as npa
 from autograd import grad
 import meep as mp
@@ -15,9 +18,7 @@ def make_problem(
     dimensions=2,
     averaging=False,
     courant=0.25,
-    reuse=False,
-    complex_fields=False,
-    fom_fn=None,
+    objective=None,
     anisotropic=False,
     sampling_interval=1,
 ):
@@ -40,14 +41,7 @@ def make_problem(
         beta=4 if averaging else 0,
         do_averaging=averaging,
     )
-    design = tm.DesignGrid(
-        material_grid=grid,
-        center=mp.Vector3(),
-        size=size,
-        shape=shape,
-        background=air,
-        design_material=dielectric,
-    )
+    design = mp.Block(size=size, material=grid)
     regions = []
     for axis in range(dimensions):
         for sign in (-1, 1):
@@ -70,7 +64,6 @@ def make_problem(
     )
     spec = tm.SimulationSpec(
         cell_size=mp.Vector3(3, 3, 3 if dimensions == 3 else 0),
-        dimensions=dimensions,
         resolution=resolution,
         courant=courant,
         boundary_layers=[mp.PML(0.4)],
@@ -84,23 +77,13 @@ def make_problem(
         ],
         eps_averaging=averaging,
     )
-    if complex_fields:
-        original_make = spec.make
-
-        def make(sources=None, **kwargs):
-            sim = original_make(sources, **kwargs)
-            sim.force_complex_fields = True
-            return sim
-
-        spec.make = make
     obj = tm.TDAObjective(
         simulation=spec,
         design=design,
         target=target,
         t_final=24,
         chunk_balancer=None,
-        reuse_simulation=reuse,
-        fom_fn=fom_fn,
+        objective=objective,
         sampling_interval=sampling_interval,
     )
     x = np.random.default_rng(715).uniform(0.25, 0.75, np.prod(shape))
@@ -163,12 +146,14 @@ def test_farfield_averaged_gradient(dimensions, component, sampling_interval):
 
 
 @pytest.mark.parametrize("complex_fields", [False, True])
-def test_farfield_custom_complex_objective_and_reuse(complex_fields):
+def test_farfield_custom_complex_objective_and_reuse(monkeypatch, complex_fields):
     mp.verbosity(0)
+    if complex_fields:
+        monkeypatch.setattr(
+            mp, "Simulation", partial(mp.Simulation, force_complex_fields=True)
+        )
     obj, x, _ = make_problem(
-        complex_fields=complex_fields,
-        reuse=True,
-        fom_fn=lambda fields, dt: npa.real(
+        objective=lambda fields, dt: npa.real(
             fields[0, 0, 2] * (0.7 + 0.3j) + fields[1, 1, 3] * (0.2 - 0.6j)
         ),
     )
@@ -181,14 +166,63 @@ def test_farfield_custom_complex_objective_and_reuse(complex_fields):
     assert abs(gradient @ direction - fd) / abs(fd) < 5e-3
 
 
-def test_farfield_manual_covector_keeps_dt_contract():
+@pytest.mark.parametrize("broadband", [False, True], ids=["tda", "broadband"])
+def test_selected_farfield_components_match_full_field_and_fd(broadband):
+    full, rho, target = make_problem(component=mp.Ez)
+    full.fom(rho)
+    canonical = full.last_far_fields.copy()
+    assert canonical.shape == (2, 2, 6)
+    selected = replace(target, component=(mp.Hy, mp.Ez))
+
+    def interference(fields, dt):
+        assert fields.shape == (2, 2, 2)
+        return npa.sum(npa.abs(fields[..., 0] + 0.7j * fields[..., 1]) ** 2)
+
+    common = dict(
+        design=full.design,
+        simulation=full._simulation_spec,
+        t_final=full.t_final,
+        chunk_balancer=None,
+    )
+    if broadband:
+        cls = tm.BroadbandTDAObjective
+        common.update(targets=[selected])
+    else:
+        cls = tm.TDAObjective
+        common.update(target=selected)
+    expected_intensity = 0.5 * np.sum(np.abs(canonical[..., 2]) ** 2)
+    assert cls(**common).fom(rho) == pytest.approx(expected_intensity, rel=1e-10)
+    problem = (
+        cls(objective=lambda bands, dt: interference(bands[0], dt), **common)
+        if broadband
+        else cls(objective=interference, **common)
+    )
+    value, gradient = problem.fom_and_grad(rho)
+    assert value == pytest.approx(interference(canonical[..., [4, 2]], 1.0), rel=1e-10)
+    stored = problem.last_far_fields[0] if broadband else problem.last_far_fields
+    np.testing.assert_allclose(stored, canonical, rtol=1e-10, atol=1e-13)
+    direction = np.random.default_rng(716).uniform(0.2, 1.0, rho.size)
+    direction /= np.linalg.norm(direction)
+    steps = [2e-4, 1e-4]
+    fd = [
+        (problem.fom(rho + h * direction) - problem.fom(rho - h * direction)) / (2 * h)
+        for h in steps
+    ]
+    assert abs(fd[1]) > 1e-8
+    assert fd[0] == pytest.approx(fd[1], rel=1e-3, abs=0)
+    assert gradient @ direction == pytest.approx(fd[1], rel=5e-3, abs=0)
+
+
+def test_farfield_manual_covector_keeps_dt_contract(monkeypatch):
     mp.verbosity(0)
+    monkeypatch.setattr(
+        mp, "Simulation", partial(mp.Simulation, force_complex_fields=True)
+    )
     obj, x, _ = make_problem(
-        complex_fields=True,
-        fom_fn=lambda fields, dt: npa.real(fields[0, 0, 2] * (0.7 + 0.3j)),
+        objective=lambda fields, dt: npa.real(fields[0, 0, 2] * (0.7 + 0.3j)),
     )
     automatic = obj.fom_and_grad(x)
-    obj.adjoint_signal_fn = lambda fields, dt: grad(obj.fom_fn, 0)(fields, dt) / dt
+    obj.adjoint_signal_fn = lambda fields, dt: grad(obj.objective, 0)(fields, dt) / dt
     manual = obj.fom_and_grad(x)
     np.testing.assert_allclose(manual[0], automatic[0], rtol=1e-13)
     np.testing.assert_allclose(manual[1], automatic[1], rtol=1e-12, atol=1e-14)
@@ -230,11 +264,28 @@ def test_farfield_rejects_invalid_surface_configuration(invalid):
         obj.fom(x)
 
 
+def test_farfield_static_material_callback_keeps_same_grid():
+    objective, rho, _ = make_problem()
+    reference = objective.fom_and_grad(rho)
+    spec = objective._simulation_spec
+    spec.geometry = [
+        *spec.geometry,
+        mp.Block(
+            center=mp.Vector3(0.55, 0.4),
+            size=mp.Vector3(0.1, 0.1),
+            material=lambda position: mp.air,
+        ),
+    ]
+    value, gradient = objective.fom_and_grad(rho)
+    assert value == pytest.approx(reference[0], rel=1e-12)
+    np.testing.assert_allclose(gradient, reference[1], rtol=1e-11, atol=1e-12)
+
+
 def test_farfield_rejects_nonfinite_objective_or_covector():
-    obj, x, _ = make_problem(fom_fn=lambda fields, dt: np.nan)
+    obj, x, _ = make_problem(objective=lambda fields, dt: np.nan)
     with pytest.raises(ValueError, match="objective values must be finite"):
         obj.fom(x)
-    obj.fom_fn = lambda fields, dt: npa.sum(npa.abs(fields) ** 2)
+    obj.objective = lambda fields, dt: npa.sum(npa.abs(fields) ** 2)
     obj.adjoint_signal_fn = lambda fields, dt: np.full_like(fields, np.nan)
     with pytest.raises(ValueError, match="covectors must be finite"):
         obj.fom_and_grad(x)
@@ -296,7 +347,7 @@ def test_farfield_mirror_sources_stay_within_active_process_groups():
         reduced, _, _ = make_problem(component=mp.Hz)
         for obj in (full, reduced):
             obj._simulation_spec.sources[0].center = mp.Vector3()
-            obj.objective = tm.Near2FarTarget(
+            obj._target_monitor = tm.Near2FarTarget(
                 target.near_regions,
                 target.frequencies,
                 [mp.Vector3(3 + group, 0.4 + 0.2 * group), mp.Vector3(2, -2 - group)],

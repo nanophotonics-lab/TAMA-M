@@ -33,7 +33,7 @@ jobs:
           post-cleanup: all
           create-args: >-
             python=${{ matrix.python-version }}
-            pymeep=1.34.0=mpi_mpich_*
+            pymeep=1.35.0=mpi_mpich_*
             mpi4py=4.1.2
             mpich=4.3.2
             cxx-compiler
@@ -58,7 +58,7 @@ jobs:
           python -m build --sdist --no-isolation --outdir "$RUNNER_TEMP/dist"
           tar -xzf "$RUNNER_TEMP"/dist/tama_m-*.tar.gz -C "$RUNNER_TEMP/release"
           source_dir=$(find "$RUNNER_TEMP/release" -mindepth 1 -maxdepth 1 -type d -name 'tama_m-*')
-          python -m pip wheel --no-build-isolation --no-deps --wheel-dir "$RUNNER_TEMP/wheelhouse" "$source_dir" "$source_dir/native/meep"
+          python -m pip wheel --no-build-isolation --no-deps --wheel-dir "$RUNNER_TEMP/wheelhouse" "$source_dir" "$source_dir/native"
           python -m pip install --no-deps "$RUNNER_TEMP"/wheelhouse/*.whl
           echo "TAMA_RELEASE_SOURCE=${source_dir}" >> "$GITHUB_ENV"
 
@@ -82,7 +82,7 @@ jobs:
           python -c "import re, sys, meep, mpi4py; from mpi4py import MPI; \
           expected = tuple(map(int, '${{ matrix.python-version }}'.split('.'))); \
           assert sys.version_info[:2] == expected; \
-          assert meep.__version__ == '1.34.0'; \
+          assert meep.__version__ == '1.35.0'; \
           assert mpi4py.__version__ == '4.1.2'; \
           assert re.search(r'MPICH Version:\s+4\.3\.2\b', MPI.Get_library_version())"
 

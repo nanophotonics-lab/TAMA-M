@@ -1,12 +1,10 @@
 """Meep near-to-far pullback with TAMA's finite-time source convention.
 
-Mirror runs require Meep's default chunk layout: explicit partitions can
-duplicate near-surface quadrature in Meep 1.34.
+Mirror runs require Meep's default chunk layout.
 """
 
 import gc
 
-from autograd import grad
 import autograd.numpy as npa
 import meep as mp
 from meep.simulation import py_v3_to_vec
@@ -20,20 +18,29 @@ from .native_design import (
     _run_native_adjoint_loop,
 )
 from .sampling_grid import (
-    _require_no_meep_symmetries,
+    _validate_meep_symmetries,
     history_storage_dtype,
 )
 from .design_collection import (
+    _apply_design_update,
     _collection_components as _native_design_components,
     _collection_gradient_scale as _native_design_gradient_scale,
 )
 from . import native_sampler
-from .objectives import _adjoint_source_time
+from .objectives import _adjoint_source_time, _objective_value_and_grad
 from .nyquist import _aligned_run_until
+from .specs import _can_restart_forward
 
 
 def farfield_intensity(fields, dt):
-    """Sum electric-field intensity over the requested points and frequencies."""
+    """Sum electric-field intensity over the requested points and frequencies.
+
+    Args:
+        fields: Complex Meep far fields with shape (points, frequencies, 6).
+            The first three components are electric.
+        dt: Simulation time step supplied to target objectives. This discrete
+            frequency sum is independent of the time step.
+    """
     return 0.5 * npa.sum(npa.abs(fields[..., :3]) ** 2)
 
 
@@ -42,10 +49,10 @@ def _validate_simulation(sim, chunk_layout):
         raise ValueError(
             "Near2FarTarget requires Cartesian 2D/3D or cylindrical coordinates"
         )
-    _require_no_meep_symmetries(sim)
+    _validate_meep_symmetries(sim)
     if sim.symmetries and chunk_layout is not None:
         raise ValueError(
-            "Near2FarTarget with Mirrors does not support explicit chunk_layout; "
+            "Near2FarTarget with Mirrors does not support explicit chunk_layout. "
             "Meep can duplicate near-surface quadrature for this combination"
         )
     if sim.k_point and any(complex(x) != 0 for x in sim.k_point):
@@ -128,6 +135,14 @@ def farfield_sources(sim, monitor, target, covector, actual_time):
     the common minus sign. Indexed amplitudes are current densities, so divide
     by the Yee-cell volume. The native cylindrical transpose also corrects
     Meep's radial normalization. No frequency-domain i*omega scale is used.
+
+    Args:
+        sim: Forward simulation with the recorded near-to-far monitor.
+        monitor: Meep near-to-far monitor for this target.
+        target: Near2FarTarget defining the far points and frequencies.
+        covector: Complex objective derivative with shape (points, frequencies, 6)
+            in Meep component order, paired as Re(sum(covector * delta_field)).
+        actual_time: Final forward time in Meep units, used for time reversal.
     """
     frequencies = np.asarray(target.frequencies)
     points = np.asarray([tuple(p) for p in target.far_points]).reshape(-1)
@@ -137,9 +152,9 @@ def farfield_sources(sim, monitor, target, covector, actual_time):
         points,
         len(target.far_points),
         np.ascontiguousarray(covector, dtype=np.complex128),
-        1e-3,
+        1e-3,  # greencyl_tol: Meep's default, as used by get_farfield
     )
-    # SWIG vector iteration returns temporary owning wrappers; retain them while
+    # SWIG vector iteration returns temporary owning wrappers. Retain them while
     # the native pullback reads their addresses.
     data = tuple(raw_data)
     sources = []
@@ -201,6 +216,16 @@ def farfield_sources(sim, monitor, target, covector, actual_time):
 
 
 def add_near2far_monitors(sim, targets, max_frequency, *, chunk_layout):
+    """Add one near-to-far monitor per target before the forward run.
+
+    Args:
+        sim: Meep simulation with forward sources.
+        targets: Ordered Near2FarTarget objects with near surfaces and frequencies.
+        max_frequency: Optional upper frequency for sparse history sampling.
+            It must cover every target frequency.
+        chunk_layout: Partition from the simulation specification. Mirror
+            symmetry requires the automatic partition, specified by None.
+    """
     # Tensor material setup may already have populated Meep's automatic layout.
     _validate_simulation(sim, chunk_layout)
     if max_frequency is not None and max_frequency < max(
@@ -231,7 +256,58 @@ def _synchronize_callback_error(error, operation="near-to-far callback"):
         raise RuntimeError(f"{operation} failed on another MPI rank")
 
 
-def farfield_values(sim, monitors, targets, fom_fns, dt):
+def selected_farfield(target, fields, cylindrical):
+    """Return the far-field components in the order the target requests.
+
+    Args:
+        target: Near2FarTarget whose components select the observation.
+        fields: Array with shape (points, frequencies, 6) in Meep component order.
+        cylindrical: True for cylindrical components and False for Cartesian components.
+    """
+    if target._selected_components is None:
+        return fields
+    return fields[..., target._component_indices(cylindrical=cylindrical)]
+
+
+def _farfield_objective(target, fn, cylindrical):
+    if fn is not None and fn is not farfield_intensity:
+        return fn
+    if target._selected_components is None:
+        return farfield_intensity
+    indices = target._component_indices(cylindrical=cylindrical)
+    electric = tuple(i for i, channel in enumerate(indices) if channel < 3)
+
+    def electric_intensity(selected, dt):
+        return 0.5 * npa.sum(npa.abs(selected[..., electric]) ** 2)
+
+    return electric_intensity
+
+
+def default_farfield_objective(targets, cylindrical):
+    """Return an objective that sums intensity over the selected electric components.
+
+    Args:
+        targets: Ordered Near2FarTarget objects corresponding to the input fields.
+        cylindrical: True for cylindrical components and False for Cartesian components.
+    """
+    intensities = tuple(
+        _farfield_objective(target, None, cylindrical) for target in targets
+    )
+
+    def objective(bands, dt):
+        return sum(fn(field, dt) for fn, field in zip(intensities, bands))
+
+    return objective
+
+
+def read_farfields(sim, monitors, targets):
+    """Read one complex array of shape (points, frequencies, 6) per target.
+
+    Args:
+        sim: Forward simulation after the near-to-far monitors have accumulated fields.
+        monitors: Meep near-to-far monitors in target order.
+        targets: Near2FarTarget objects specifying the far points and frequencies.
+    """
     fields = [
         np.asarray(
             [sim.get_farfield(monitor, point) for point in target.far_points]
@@ -239,60 +315,53 @@ def farfield_values(sim, monitors, targets, fom_fns, dt):
         for target, monitor in zip(targets, monitors)
     ]
     error = None
-    try:
-        if any(not np.all(np.isfinite(f)) for f in fields):
-            raise ValueError(
-                "near-to-far fields must be finite; check far points and near surfaces"
-            )
-        values = np.asarray(
-            [float((fn or farfield_intensity)(f, dt)) for fn, f in zip(fom_fns, fields)]
+    if any(not np.all(np.isfinite(field)) for field in fields):
+        error = ValueError(
+            "near-to-far fields must be finite. Check far points and near surfaces"
         )
-        if not np.all(np.isfinite(values)):
-            raise ValueError("near-to-far objective values must be finite")
-    except Exception as exc:
-        error = exc
     _synchronize_callback_error(error)
-    return fields, values
+    return fields
 
 
 def farfield_adjoint_sources(
-    sim,
-    monitors,
-    targets,
-    fields,
-    fom_fns,
-    adjoint_signal_fns,
-    coefficients,
-    actual_time,
-    dt,
+    sim, monitors, targets, fields, observation_covectors, actual_time
 ):
+    """Build adjoint sources from derivatives of the selected far-field observations.
+
+    Args:
+        sim: Forward simulation with its original monitor and chunk layout.
+        monitors: Meep near-to-far monitors in target order.
+        targets: Near2FarTarget objects in objective order.
+        fields: Full arrays of shape (points, frequencies, 6), one per target.
+        observation_covectors: Objective derivatives with respect to each selected
+            array, in the component order requested by that target.
+        actual_time: Final forward time in Meep units, used for time reversal.
+    """
     covectors = []
     error = None
     try:
-        for f, fn, adjoint_fn in zip(fields, fom_fns, adjoint_signal_fns):
-            covector = (
-                grad(fn or farfield_intensity, 0)(f, dt)
-                if adjoint_fn is None
-                else np.asarray(adjoint_fn(f, dt)) * dt
-            )
-            if covector.shape != f.shape:
+        for target, field, derivative in zip(targets, fields, observation_covectors):
+            indices = target._component_indices(cylindrical=sim.is_cylindrical)
+            expected_shape = (*field.shape[:-1], len(indices))
+            covector = np.asarray(derivative)
+            if covector.shape != expected_shape:
                 raise ValueError(
-                    "near-to-far adjoint_signal_fn must match far_fields shape"
+                    "near-to-far adjoint covector must match far_fields shape"
                 )
             if not np.all(np.isfinite(covector)):
                 raise ValueError("near-to-far adjoint covectors must be finite")
+            if target._selected_components is not None:
+                full_covector = np.zeros_like(field)
+                full_covector[..., indices] = covector
+                covector = full_covector
             covectors.append(covector)
     except Exception as exc:
         error = exc
     # All local callbacks finish before any rank enters near_sourcedata collectives.
     _synchronize_callback_error(error)
     sources = []
-    for target, monitor, covector, coefficient in zip(
-        targets, monitors, covectors, coefficients
-    ):
-        sources.extend(
-            farfield_sources(sim, monitor, target, coefficient * covector, actual_time)
-        )
+    for target, monitor, covector in zip(targets, monitors, covectors):
+        sources.extend(farfield_sources(sim, monitor, target, covector, actual_time))
     return sources
 
 
@@ -303,12 +372,28 @@ def evaluate_near2far(
     forward_sources=(),
     *,
     targets=None,
-    fom_fns=None,
-    adjoint_signal_fns=None,
-    scalarize=None,
+    joint_objective=None,
 ):
-    """Run the shared native design-history loop with a spectral target."""
-    objective.update_design(x)
+    """Return the near-to-far objective value and optional flat design gradient.
+
+    Args:
+        objective: TDAObjective providing the simulation, design, and sampling settings.
+        x: Flat design vector. A fixed geometry accepts None.
+        need_gradient: True to run the adjoint and compute the design gradient.
+        forward_sources: Sources passed to the objective's forward simulation builder.
+        targets: Ordered Near2FarTarget objects for broadband evaluation.
+            None selects the single target configured on the objective.
+        joint_objective: Optional broadband callable accepting (observations, dt).
+            Each band contains the selected fields for one target.
+            The real part of its scalar return value defines the objective.
+    """
+    _apply_design_update(objective.update_design, x)
+    if need_gradient and not _can_restart_forward(
+        objective._simulation_spec, objective.sim_factory, near2far=True
+    ):
+        raise ValueError(
+            "Near2FarTarget gradients require a restart-safe SimulationSpec"
+        )
     sim = None
     history = accumulator = None
     try:
@@ -318,15 +403,9 @@ def evaluate_near2far(
             and (sim.is_cylindrical or sim.dimensions == mp.CYLINDRICAL)
             and sim.m not in (-1, 0, 1)
         ):
-            raise ValueError(
-                "cylindrical gradient evaluation currently supports m=-1, 0, or +1"
-            )
+            raise ValueError("cylindrical gradients require m=-1, 0, or +1")
         multiple = targets is not None
-        targets = tuple(targets) if multiple else (objective.objective,)
-        fom_fns = tuple(fom_fns) if multiple else (objective.fom_fn,)
-        adjoint_signal_fns = (
-            tuple(adjoint_signal_fns) if multiple else (objective.adjoint_signal_fn,)
-        )
+        targets = tuple(targets) if multiple else (objective._target_monitor,)
         monitors = add_near2far_monitors(
             sim,
             targets,
@@ -342,12 +421,12 @@ def evaluate_near2far(
         )
         if need_gradient:
             components = _native_design_components(
-                sim, objective.design, objective.gradient_components
+                sim, objective._design, objective.gradient_components
             )
-            scale = _native_design_gradient_scale(sim, objective.design)
+            scale = _native_design_gradient_scale(sim, objective._design)
             dtype = history_storage_dtype(sim, objective.history_dtype)
             history = _NativeDesignHistorySet(
-                objective.design,
+                objective._design,
                 components,
                 dtype,
                 lambda shape: objective._make_history_memmap(shape, dtype=dtype),
@@ -368,36 +447,48 @@ def evaluate_near2far(
         actual_time = sim.round_time()
         source_time = _adjoint_source_time(sim)
         objective.last_actual_time = actual_time
-        far_fields, values = farfield_values(sim, monitors, targets, fom_fns, dt)
+        far_fields = read_farfields(sim, monitors, targets)
         objective.last_far_fields = (
             tuple(f.copy() for f in far_fields) if multiple else far_fields[0].copy()
         )
         error = None
         try:
+            bands = tuple(
+                selected_farfield(target, field, sim.is_cylindrical)
+                for target, field in zip(targets, far_fields)
+            )
             if multiple:
-                value, coefficients, info = scalarize(
-                    values, need_gradient=need_gradient
+                if joint_objective is None:
+                    joint_objective = default_farfield_objective(
+                        targets, sim.is_cylindrical
+                    )
+                value, covectors = _objective_value_and_grad(
+                    objective, joint_objective, bands, dt, need_gradient=need_gradient
                 )
             else:
-                value, coefficients = float(values[0]), (1.0,)
-            if not np.isfinite(value) or (
-                need_gradient and not np.all(np.isfinite(coefficients))
-            ):
-                raise ValueError(
-                    "near-to-far scalarization value and coefficients must be finite"
+                fn = _farfield_objective(
+                    targets[0], objective.objective, sim.is_cylindrical
                 )
+                value, derivative = _objective_value_and_grad(
+                    objective,
+                    fn,
+                    bands[0],
+                    dt,
+                    need_gradient=need_gradient and objective.adjoint_signal_fn is None,
+                )
+                if derivative is not None:
+                    covectors = (derivative,)
+                elif need_gradient:
+                    covectors = (
+                        np.asarray(objective.adjoint_signal_fn(bands[0], dt)) * dt,
+                    )
+            if not np.isfinite(value):
+                raise ValueError("near-to-far objective values must be finite")
         except Exception as exc:
             error = exc
         _synchronize_callback_error(error)
         if multiple:
-            objective.last_band_objectives = values
-            objective.last_band_losses = -values
-            objective.last_band_coeffs = coefficients
-            objective.last_scalarization_info = info
             objective.last_total_fom = value
-            objective.last_smooth_min = (
-                info.get("smooth_min") if isinstance(info, dict) else None
-            )
         if not need_gradient:
             return value, None
         sources = farfield_adjoint_sources(
@@ -405,11 +496,8 @@ def evaluate_near2far(
             monitors,
             targets,
             far_fields,
-            fom_fns,
-            adjoint_signal_fns,
-            coefficients,
+            covectors,
             source_time,
-            dt,
         )
         # Keep the exact forward chunk/index ownership used by near_sourcedata.
         if sim.is_cylindrical and sim.m != 0:
@@ -418,7 +506,7 @@ def evaluate_near2far(
         sim.clear_dft_monitors()
         sim.change_sources(sources)
         accumulator = _NativeDesignAccumulator(
-            objective.design, components, history.signatures, False
+            objective._design, components, history.signatures, False
         )
         if not sim.is_cylindrical:
             accumulator.fields.update(history.take_material_plans(sim))

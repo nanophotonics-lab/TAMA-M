@@ -57,7 +57,6 @@ def test_material_endpoints_rejected_before_meep_initialization(
         cell_size=mp.Vector3(2, 2),
         resolution=4,
         geometry=[mp.Block(size=mp.Vector3(1, 1, mp.inf), material=grid)],
-        eps_averaging=True,
     )
 
     def unexpected_initialization(*args):

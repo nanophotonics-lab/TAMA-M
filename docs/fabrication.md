@@ -1,123 +1,44 @@
-# Periodic Fabrication Filter
+# Periodic fabrication filter
 
-This guide describes TAMA-M. See the [Python API](api.md) for imports and evaluation methods.
+Use `periodic_conic_filter` to smooth material weights across a periodic
+unit-cell boundary. Its transpose, `periodic_conic_filter_vjp`, maps the
+gradient with respect to the filtered weights back to the raw weights.
 
-TAMA-M exposes a normalized conic density filter and its discrete transpose for
-full-cell periodic `MaterialGrid` designs. Array axes follow `DesignGrid.shape`:
-`(x, y)` in 2D and `(x, y, z)` in 3D. Reshape a flat optimizer vector in NumPy
-C order before filtering.
+Pass a real 2D or 3D array. Give `radius` and `spacing` in the same length
+units. Use a single spacing for all axes or supply one value per array axis.
+By default, the filter smooths and wraps every axis. For a 3D array,
+`periodic_axes=(0, 1)` filters each x-y layer independently.
+Select axes on which opposite design edges represent the same physical unit-cell seam.
 
-```python
-raw_grid = raw_design.reshape(design.shape)
-filtered_grid = tm.periodic_conic_filter(
-    raw_grid,
-    radius=filter_radius,
-    spacing=design.spacing,
-    periodic_axes=(0, 1),
-)
-material_weights = tm.tanh_projection(
-    filtered_grid,
-    beta=projection_beta,
-    eta=0.5,
-)
-value, material_gradient = objective.fom_and_grad(
-    material_weights.ravel()
-)
-```
+At distance `d`, the kernel weight is proportional to
+`max(0, 1 - d / radius)`. The filter uses the shortest distance across
+periodic boundaries and normalizes the kernel to preserve constant densities.
+The radius sets the smoothing distance. A minimum linewidth or gap requires
+a separate check of the projected geometry.
 
-The `periodic_axes` are both filtered and wrapped. Axes not listed are neither
-filtered nor wrapped. Consequently, `periodic_axes=(0, 1)` applies the same
-x-y filter independently to each z layer of a 3D design. Use the same periodic
-axes as the physical unit cell; normal-incidence x-y periodic simulations use
-`SimulationSpec(k_point=mp.Vector3())` and z-directed PML.
+## Using the filter with an objective
 
-For grid index offset `k` on a periodic axis of length `N` and spacing `h`, the
-kernel uses the minimum-image, or toroidal, distance
-`h * min(k, N - k)`. Its unnormalized weight is
-`max(0, 1 - distance / radius)`, including the multidimensional Euclidean
-distance when more than one axis is filtered. The complete discrete kernel is
-normalized to sum to one. Circular convolution therefore preserves a constant
-field and couples variables continuously across each unit-cell seam. This is a
-discrete periodic filter; it does not zero-pad or renormalize an edge stencil.
-The radius controls the smoothing support. By itself it does not certify a
-minimum printable linewidth or spacing; that claim requires a chosen
-projection/robust formulation and separate geometry checks.
-
-## Gradient Chain Rule
-
-`MultiTDAObjective` and `TDAObjective` return a gradient with respect to the
-weights written into `MaterialGrid`. Pull it back in the reverse order of the
-forward transformations:
+This function takes a single-region TAMA-M objective, a 2D or 3D array of raw
+weights, and the filter settings. It returns the objective value and a flat
+gradient in the same C order as the optimizer vector.
 
 ```python
-filtered_gradient = tm.tanh_projection_vjp(
-    filtered_grid,
-    material_gradient.reshape(design.shape),
-    beta=projection_beta,
-    eta=0.5,
-)
-raw_gradient = tm.periodic_conic_filter_vjp(
-    filtered_gradient,
-    radius=filter_radius,
-    spacing=design.spacing,
-    periodic_axes=(0, 1),
-).ravel()
+import tama_m as tm
+
+
+def filtered_fom_and_grad(problem, raw_grid, *, radius, spacing):
+    settings = dict(radius=radius, spacing=spacing, periodic_axes=(0, 1))
+    filtered = tm.periodic_conic_filter(raw_grid, **settings)
+    value, material_gradient = problem.fom_and_grad(filtered.ravel())
+    gradient = tm.periodic_conic_filter_vjp(
+        material_gradient.reshape(raw_grid.shape), **settings
+    )
+    return value, gradient.ravel()
 ```
 
-Thus the forward path is
-`raw -> periodic conic filter -> tanh projection -> MaterialGrid`, and the
-reverse path is
-`MaterialGrid gradient -> projection VJP -> conic-filter VJP -> raw gradient`.
-The conic filter is a real centrosymmetric circular convolution, but the VJP
-still applies the conjugated Fourier transfer explicitly. These VJP functions
-are the supported differentiation path; the NumPy FFT implementation is not an
-`autograd.numpy` primitive.
-
-The RGB example clips the projected weights to `[0, 1]` immediately before
-the `MaterialGrid` update. The analytic filter/projection chain already maps a
-bounded raw design into this interval; the clip only guards FFT roundoff at an
-exact endpoint, so the documented VJP is unchanged in the interior.
-
-`beta=0` (and numerically indistinguishable positive values below the
-double-precision stability threshold) makes the projection and its VJP exact
-identities. In this example, use `MaterialGrid(beta=0, do_averaging=False)`
-because the external projection is applied before `DesignGrid.update_weights`.
-The Cartesian native gradient also supports MaterialGrid's internal projection
-and averaging. When using those options, TAMA-M includes their derivatives;
-apply only the VJPs of mappings that you perform outside the MaterialGrid.
-
-## RGB Router Example
-
-[`examples/tda_3d_gamma_rgb_router.py`](../examples/tda_3d_gamma_rgb_router.py)
-is a reduced normal-incidence 3D example. It performs a homogeneous no-device
-forward calibration with the same source, time grid, temporal filters, and
-full-cell flux quadrature. The resulting incident flux for each band is fixed
-for all optimization iterations. The device objective contains all nine
-band-detector pairs, not only the three desired diagonal terms, and reports
-the incident-normalized 3-by-3 efficiency matrix through its scalarization
-metadata. Its off-diagonal terms are signed transmitted-flux ratios. Their
-squares enter the crosstalk penalty, so a negative local flux cannot improve
-the objective.
-
-Build the calibration and device objectives without running FDTD:
-
-```bash
-python examples/tda_3d_gamma_rgb_router.py --dry-run
-```
-
-Run the deliberately small optimization in serial or MPI:
-
-```bash
-python examples/tda_3d_gamma_rgb_router.py --iterations 1
-mpirun -np 8 python examples/tda_3d_gamma_rgb_router.py --iterations 5
-```
-
-Pass `--output design.npz` to perform one final value-only evaluation and save
-the matching raw, filtered, and projected densities together with the fixed
-incident fluxes and 3-by-3 efficiency metrics. `--dry-run` never writes this
-file.
-
-The example uses coarse detector quadrature and a short run for API and
-regression tests. Production results require convergence sweeps over the time
-horizon, FIR length, spatial resolution, detector quadrature, filter radius,
-and optimization schedule.
+When `MaterialGrid` applies internal projection, its gradient already
+includes the projection derivative. To project the filtered array externally,
+use `meep.adjoint.tanh_projection` before calling the objective.
+Leave the grid's internal `beta` at zero for that setup. Apply the external
+projection's vector-Jacobian product before the conic-filter transpose.
+[Design gradients](design-gradients.md) describes the material derivative.

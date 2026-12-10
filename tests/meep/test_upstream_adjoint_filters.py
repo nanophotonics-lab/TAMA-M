@@ -1,12 +1,12 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 # Meep fixture copyright (C) 2005-2026 Massachusetts Institute of Technology.
-"""TAMA filters in Meep 1.34's fully periodic conic-filter regression.
+"""TAMA filters in Meep's fully periodic conic-filter regression.
 
 Upstream: NanoComp/meep@3e7b7fee0da4a9b91b07acd9f71d35d674396563,
 python/tests/test_adjoint_solver.py::TestAdjointSolver.test_periodic_design.
 The mesh, seed, radius, projection, solid/void constraints, shifts, and
 15-place scalar and gradient-L1 comparisons are retained. Meep supplies
-the constraint functions; TAMA supplies the filter, projection, and VJPs.
+the constraints and projection. TAMA supplies the periodic filter and its VJP.
 
 Only the conic branch with both axes periodic has matching semantics.
 Meep filters nonperiodic axes with edge padding, whereas TAMA leaves axes
@@ -30,7 +30,7 @@ import tama_m as tm
 )
 @pytest.mark.parametrize("axis, fraction", [(0, 0.19), (1, 0.28)], ids=["x", "y"])
 def test_upstream_fully_periodic_conic_constraints(constraint, eta, axis, fraction):
-    # These callbacks expose TAMA's explicit VJPs to Meep's Autograd objective.
+    # These callbacks expose the periodic filter and its VJP to Meep's Autograd objective.
     @primitive
     def filter_f(weights):
         return tm.periodic_conic_filter(
@@ -44,16 +44,8 @@ def test_upstream_fully_periodic_conic_constraints(constraint, eta, axis, fracti
         ),
     )
 
-    @primitive
     def threshold_f(weights):
-        return tm.tanh_projection(weights, beta=10, eta=0.5)
-
-    defvjp(
-        threshold_f,
-        lambda result, weights: lambda cotangent: tm.tanh_projection_vjp(
-            weights, cotangent, beta=10, eta=0.5
-        ),
-    )
+        return mpa.tanh_projection(weights, 10, 0.5)
 
     weights = 0.5 * np.random.RandomState(9861548).rand(91, 91)
     shift = int(fraction * weights.shape[axis])
@@ -63,7 +55,7 @@ def test_upstream_fully_periodic_conic_constraints(constraint, eta, axis, fracti
         400,
         eta,
         lambda x: mpa.conic_filter(x, 0.3, 1.5, 1.5, 60, (0, 1)),
-        lambda x: mpa.tanh_projection(x, 10, 0.5),
+        threshold_f,
         60,
         (0, 1),
     )

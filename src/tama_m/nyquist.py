@@ -1,10 +1,6 @@
 """Nyquist-rate helpers for sparse time-domain field histories."""
 
-import ctypes
-import ctypes.util
-import os
 from collections.abc import Mapping
-from contextlib import contextmanager
 from numbers import Real
 
 import numpy as np
@@ -19,62 +15,6 @@ _RECONSTRUCTION_WINDOWS = {
     "bartlett",
     "kaiser",
 }
-
-
-def _openblas_thread_controls():
-    """Return OpenBLAS's thread-local setter and current-thread getter."""
-    try:
-        library_path = ctypes.util.find_library("blas")
-        if not library_path:
-            return None, None
-        library = ctypes.CDLL(library_path)
-        setter = library.openblas_set_num_threads_local
-        setter.argtypes = [ctypes.c_int]
-        setter.restype = ctypes.c_int
-        getter = library.openblas_get_num_threads
-        getter.argtypes = []
-        getter.restype = ctypes.c_int
-        return setter, getter
-    except (AttributeError, OSError):
-        return None, None
-
-
-def _reconstruction_blas_threads() -> int:
-    try:
-        available_cpus = len(os.sched_getaffinity(0))
-    except AttributeError:
-        available_cpus = os.cpu_count() or 1
-    local_processes = 1
-    for variable in (
-        "MPI_LOCALNRANKS",
-        "OMPI_COMM_WORLD_LOCAL_SIZE",
-        "MPI_LOCAL_SIZE",
-    ):
-        try:
-            local_processes = max(local_processes, int(os.environ.get(variable, 1)))
-        except ValueError:
-            pass
-    return max(1, min(8, available_cpus // local_processes))
-
-
-_OPENBLAS_SET_LOCAL_THREADS, _OPENBLAS_GET_THREADS = _openblas_thread_controls()
-_RECONSTRUCTION_BLAS_THREADS = _reconstruction_blas_threads()
-
-
-@contextmanager
-def _limited_reconstruction_blas_threads():
-    """Temporarily cap this process's reconstruction BLAS threads."""
-    previous_threads = None
-    if _OPENBLAS_SET_LOCAL_THREADS is not None and _OPENBLAS_GET_THREADS is not None:
-        current_threads = _OPENBLAS_GET_THREADS()
-        if current_threads > _RECONSTRUCTION_BLAS_THREADS:
-            previous_threads = current_threads
-            _OPENBLAS_SET_LOCAL_THREADS(_RECONSTRUCTION_BLAS_THREADS)
-    try:
-        yield
-    finally:
-        if previous_threads is not None:
-            _OPENBLAS_SET_LOCAL_THREADS(previous_threads)
 
 
 def _positive_finite_float(value, name: str) -> float:
@@ -169,25 +109,22 @@ def _reconstruction_window_values(
 
 
 def nyquist_sampling_interval(max_frequency: float, dt: float) -> int:
-    """Return the largest FDTD-step interval satisfying the Nyquist limit.
+    """Return the largest sampling stride M that satisfies the Nyquist limit.
 
-    This implements `floor(1 / (2 * max_frequency * dt))`. The caller is
-    responsible for choosing a maximum frequency that covers the source,
-    objective, adjoint response, generated frequencies, and a safety margin
-    that keeps relevant energy strictly below the resulting sparse Nyquist
-    frequency. If even full-rate FDTD sampling cannot satisfy that strict
-    bound, the configuration is rejected instead of silently returning one.
+    Full-rate sampling requires `max_frequency < 1 / (2 * dt)`. The stored
+    samples have period `M * dt` and allow `max_frequency <= 1 / (2 * M * dt)`.
 
     Args:
-        max_frequency: Highest relevant temporal frequency in Meep units.
-        dt: FDTD time step in Meep units.
+        max_frequency: Highest relevant temporal frequency, in units of c/a.
+        dt: FDTD time step, in units of a/c.
 
     Returns:
-        Positive integer number of FDTD steps between stored field samples.
+        Sampling stride M, the number of FDTD steps between stored field
+        samples.
 
     Raises:
         ValueError: If either argument is non-finite or not positive, or if
-            `max_frequency` is not below the full-rate temporal Nyquist limit.
+            `max_frequency >= 1 / (2 * dt)`.
     """
     max_frequency = _positive_finite_float(max_frequency, "max_frequency")
     dt = _positive_finite_float(dt, "dt")
@@ -196,7 +133,22 @@ def nyquist_sampling_interval(max_frequency: float, dt: float) -> int:
             "max_frequency must be below the full-rate temporal Nyquist "
             "frequency 1 / (2 * dt)"
         )
-    return int(np.floor(1.0 / (2.0 * max_frequency * dt)))
+    f_num, f_den = max_frequency.as_integer_ratio()
+    dt_num, dt_den = dt.as_integer_ratio()
+    # Bracket the cutoff without first rounding its reciprocal to an integer.
+    lower = 1
+    upper = 2 * (1 + (f_den * dt_den) // (2 * f_num * dt_num))
+    while upper - lower > 1:
+        stride = (lower + upper) // 2
+        try:
+            period = (stride * dt_num) / dt_den
+        except OverflowError:
+            period = float("inf")
+        if max_frequency <= 0.5 / period:
+            lower = stride
+        else:
+            upper = stride
+    return lower
 
 
 def _aligned_run_until(
@@ -205,7 +157,7 @@ def _aligned_run_until(
     dt: float,
     sampling_interval: int,
 ) -> float:
-    """Return a run limit whose completed step count is divisible by K."""
+    """Return a run limit whose completed step count is divisible by the sampling stride M."""
     if sampling_interval <= 1:
         return float(requested_time)
     step_ratio = float(requested_time) / float(dt)
@@ -263,12 +215,8 @@ def _windowed_sinc_stencils(
 class _WindowedSincReconstructor:
     """Evaluate a fine time row from a Nyquist-sampled field history.
 
-    The paper specifies reconstruction from the sparse representation but does
-    not prescribe a numerical interpolation method. This implementation uses
-    a configurable finite-windowed cardinal-sinc kernel. Values outside the
-    recorded time interval are treated as zero; the record is never wrapped
-    periodically. The forward field should therefore be negligible at both
-    temporal endpoints.
+    The windowed-sinc kernel treats values outside the record as zero.
+    The forward field should therefore be negligible at both endpoints.
     """
 
     def __init__(
@@ -332,12 +280,11 @@ class _WindowedSincReconstructor:
         if history_start < history_stop:
             weight_start = history_start - first_row
             weight_stop = weight_start + history_stop - history_start
-            with _limited_reconstruction_blas_threads():
-                np.matmul(
-                    self._weight_matrix[:, weight_start:weight_stop],
-                    self.history[history_start:history_stop],
-                    out=self._cached_block,
-                )
+            np.matmul(
+                self._weight_matrix[:, weight_start:weight_stop],
+                self.history[history_start:history_stop],
+                out=self._cached_block,
+            )
         self._cached_coarse_index = coarse_index
 
     def _validate_fine_index(self, fine_index: int) -> int:
@@ -355,7 +302,13 @@ class _WindowedSincReconstructor:
         fine_index: int,
         destination: np.ndarray,
     ) -> np.ndarray:
-        """Write one reconstructed fine-grid row into `destination`."""
+        """Write one reconstructed fine-grid row into `destination`.
+
+        Args:
+            fine_index: Fine-grid time index from 0 through last_fine_index.
+            destination: Writable vector with the history's column count and
+                the reconstructor's output dtype.
+        """
         fine_index = self._validate_fine_index(fine_index)
         destination_array = np.asarray(destination)
         if (
@@ -377,7 +330,11 @@ class _WindowedSincReconstructor:
         return destination
 
     def sample_at(self, fine_index: int) -> np.ndarray:
-        """Return one reconstructed fine-grid row."""
+        """Return one reconstructed fine-grid row.
+
+        Args:
+            fine_index: Fine-grid time index from 0 through last_fine_index.
+        """
         destination = np.empty(self.history.shape[1], dtype=self.dtype)
         self.sample_into(fine_index, destination)
         return destination

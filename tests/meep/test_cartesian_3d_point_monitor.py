@@ -39,7 +39,7 @@ def test_cartesian_3d_point_plan_matches_meep():
 
         offsets, source_data, amplitudes = monitor.indexed_transpose_stencil()
 
-        assert native_sampler.API_VERSION == 17
+        assert native_sampler.API_VERSION == 18
         assert np.allclose(monitor.sample(), expected, rtol=2e-14, atol=2e-14)
         assert np.allclose(deferred_values, expected, rtol=2e-14, atol=2e-14)
         assert offsets.shape == (len(positions) + 1,)
@@ -60,8 +60,6 @@ def test_cartesian_3d_point_plan_matches_meep():
                     zero_source,
                     mp.Ex,
                     position,
-                    mp.Vector3(),
-                    1.0,
                     (
                         source_data[point_slice],
                         amplitudes[point_slice],
