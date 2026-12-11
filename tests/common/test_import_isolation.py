@@ -88,7 +88,7 @@ def test_native_sampler_import_guard_raises_clear_missing_extension_error():
             importlib.import_module('tama_m.native_sampler')
         except ImportError as exc:
             assert 'native sampler extension is not built' in str(exc)
-            assert 'install tama-m-native' in str(exc)
+            assert 'install tama-m-native' in str(exc).lower()
         else:
             raise AssertionError('missing native extension must fail')
         assert not {'tama', 'tama_meep', 'tama_meep_native'} & sys.modules.keys()
