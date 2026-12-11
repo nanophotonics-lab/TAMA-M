@@ -1,8 +1,7 @@
 name: MPI 8-rank tests
 
 on:
-  schedule:
-    - cron: "0 18 * * 0"
+  workflow_call:
   workflow_dispatch:
 
 permissions:

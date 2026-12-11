@@ -1,0 +1,48 @@
+name: Full CI
+
+on:
+  schedule:
+    - cron: "0 18 * * 0"
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  core-package:
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.12", "3.13"]
+    uses: ./.github/workflows/package.yml
+    with:
+      python-version: ${{ matrix.python-version }}
+
+  meep:
+    name: Meep (${{ matrix.python-version }}, ${{ matrix.numpy-spec }}, ${{ matrix.suite }})
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.13"]
+        numpy-spec: [numpy]
+        suite: [core, single, three_frequencies, multifreq_monitor, mode_source_bandwidth]
+        include:
+          - python-version: "3.11"
+            numpy-spec: numpy
+            suite: compatibility
+          - python-version: "3.12"
+            numpy-spec: numpy
+            suite: compatibility
+          - python-version: "3.12"
+            numpy-spec: numpy=1.26
+            suite: compatibility
+    uses: ./.github/workflows/meep.yml
+    with:
+      python-version: ${{ matrix.python-version }}
+      numpy-spec: ${{ matrix.numpy-spec }}
+      suite: ${{ matrix.suite }}
+
+  mpi8:
+    uses: ./.github/workflows/mpi8.yml

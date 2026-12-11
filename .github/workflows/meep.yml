@@ -1,0 +1,177 @@
+name: Meep checks
+
+on:
+  workflow_call:
+    inputs:
+      python-version:
+        type: string
+        default: "3.13"
+      numpy-spec:
+        type: string
+        default: numpy
+      suite:
+        type: string
+        default: compatibility
+
+permissions:
+  contents: read
+
+jobs:
+  meep:
+    runs-on: ubuntu-26.04
+    timeout-minutes: 30
+    env:
+      OMP_NUM_THREADS: "1"
+      PYTHONPATH: ""
+      UCX_TLS: "tcp,self"
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+
+      - name: Set temporary directory
+        # Field histories can exceed the RAM-backed /tmp quota.
+        run: echo "TMPDIR=$RUNNER_TEMP" >> "$GITHUB_ENV"
+
+      - name: Create Meep environment
+        uses: mamba-org/setup-micromamba@ce51e99f4bb8a82ab7158c4dc59ef4634c59c4f9 # v3
+        with:
+          environment-name: tama-ci
+          cache-environment: true
+          post-cleanup: all
+          create-args: >-
+            python=${{ inputs.python-version }}
+            pymeep=1.35.0=mpi_mpich_*
+            mpi4py=4.1.2
+            mpich=4.3.2
+            cxx-compiler
+            cmake
+            ninja
+            gsl
+            python-build
+            setuptools>=77
+            scikit-build-core
+            twine
+            autograd
+            ${{ inputs.numpy-spec }}
+            scipy
+            pytest
+            pip
+
+      - name: Build and install source release
+        shell: micromamba-shell {0}
+        run: |
+          #!/usr/bin/env bash
+          set -euo pipefail
+          mkdir -p "${RUNNER_TEMP}/dist" "${RUNNER_TEMP}/wheelhouse" "${RUNNER_TEMP}/release"
+          python -m build --sdist --no-isolation \
+            --outdir "${RUNNER_TEMP}/dist"
+          python -m twine check "${RUNNER_TEMP}"/dist/*.tar.gz
+          tar -xzf "${RUNNER_TEMP}"/dist/tama_m-*.tar.gz -C "${RUNNER_TEMP}/release"
+          source_dir=$(find "${RUNNER_TEMP}/release" -mindepth 1 -maxdepth 1 -type d -name 'tama_m-*')
+          python -m pip wheel --no-build-isolation --no-deps \
+            --wheel-dir "${RUNNER_TEMP}/wheelhouse" \
+            "${source_dir}" "${source_dir}/native"
+          python -m pip install --no-deps \
+            "${RUNNER_TEMP}"/wheelhouse/*.whl
+          python -m twine check "${RUNNER_TEMP}"/wheelhouse/*.whl
+          echo "TAMA_RELEASE_SOURCE=${source_dir}" >> "$GITHUB_ENV"
+
+      - name: Verify installed artifact
+        shell: micromamba-shell {0}
+        run: >-
+          python -c "from importlib.machinery import EXTENSION_SUFFIXES;
+          import importlib.util, os, pathlib, subprocess, tama_m;
+          package_dir = pathlib.Path(tama_m.__file__).parent;
+          assert (package_dir / 'py.typed').is_file();
+          assert 'site-packages' in package_dir.parts;
+          origin = importlib.util.find_spec('tama_m_native.native_sampler').origin;
+          print(origin);
+          dynamic = subprocess.check_output(['readelf', '-d', origin], text=True);
+          assert any(origin.endswith(suffix) for suffix in EXTENSION_SUFFIXES);
+          assert '\u0024ORIGIN/../../..' in dynamic;
+          assert os.environ['CONDA_PREFIX'] not in dynamic;
+          assert tama_m.native_sampler_available()"
+
+      - name: Verify validation environment
+        shell: micromamba-shell {0}
+        run: |
+          #!/usr/bin/env bash
+          set -euo pipefail
+          grep -q '^VERSION_ID="26.04"$' /etc/os-release
+          df -hT /tmp "$TMPDIR"
+          mpichversion | grep -Eq 'MPICH Version:[[:space:]]+4\.3\.2'
+          python -c "import re, sys, meep, mpi4py; from mpi4py import MPI; \
+          expected = tuple(map(int, '${{ inputs.python-version }}'.split('.'))); \
+          assert sys.version_info[:2] == expected; \
+          assert meep.__version__ == '1.35.0'; \
+          assert mpi4py.__version__ == '4.1.2'; \
+          assert re.search(r'MPICH Version:\s+4\.3\.2\b', MPI.Get_library_version())"
+
+      - name: Verify NumPy 1.26 compatibility environment
+        if: inputs.numpy-spec == 'numpy=1.26'
+        shell: micromamba-shell {0}
+        run: python -c "import numpy; assert numpy.__version__.startswith('1.26.')"
+
+      - name: Run serial tests
+        if: inputs.suite == 'core'
+        shell: micromamba-shell {0}
+        run: |
+          #!/usr/bin/env bash
+          set -euo pipefail
+          cd "$TAMA_RELEASE_SOURCE"
+          python -m pytest -q --durations=10 tests/common tests/meep \
+            --ignore=tests/meep/test_upstream_adjoint_solver.py
+
+      - name: Run upstream adjoint tests
+        if: inputs.suite != 'core' && inputs.suite != 'compatibility'
+        shell: micromamba-shell {0}
+        run: |
+          #!/usr/bin/env bash
+          set -euo pipefail
+          cd "$TAMA_RELEASE_SOURCE"
+          python -m pytest -v --durations=10 tests/meep/test_upstream_adjoint_solver.py \
+            -k "${{ inputs.suite }}"
+
+      - name: Run serial compatibility tests
+        if: inputs.suite == 'compatibility'
+        shell: micromamba-shell {0}
+        run: |
+          #!/usr/bin/env bash
+          set -euo pipefail
+          cd "$TAMA_RELEASE_SOURCE"
+          python -m pytest -q --durations=10 \
+            tests/common \
+            tests/meep/test_public_api.py \
+            tests/meep/test_native_sampler_safety.py::test_tabulated_bspline_bank_matches_scipy_and_shift \
+            tests/meep/test_native_design_finite_difference.py::test_native_multi_power_complementary_bank_matches_directional_fd
+
+      - name: Run MPI compatibility tests
+        if: inputs.suite == 'compatibility'
+        shell: micromamba-shell {0}
+        run: |
+          #!/usr/bin/env bash
+          set -euo pipefail
+          cd "$TAMA_RELEASE_SOURCE"
+          mpirun -np 2 python -m pytest -q -p no:cacheprovider \
+            tests/meep/test_active_group_reduction_mpi.py::test_inplace_reduction_reuses_buffer_and_matches_full_group_sum \
+            tests/meep/test_active_group_reduction_mpi.py::test_forced_chunked_reduction_preserves_dtype_buffer_and_sum \
+            'tests/meep/test_native_design_finite_difference.py::test_native_2d_indexed_target_on_chunk_boundary_matches_directional_fd[2-tda]'
+
+      - name: Run mpi2 test group
+        if: inputs.suite == 'core'
+        shell: micromamba-shell {0}
+        run: |
+          #!/usr/bin/env bash
+          set -euo pipefail
+          cd "$TAMA_RELEASE_SOURCE"
+          mpirun -np 2 python -m pytest -q -p no:cacheprovider tests/meep -m mpi2
+
+      - name: Run mpi4 test group
+        if: inputs.suite == 'core'
+        shell: micromamba-shell {0}
+        run: |
+          #!/usr/bin/env bash
+          set -euo pipefail
+          cd "$TAMA_RELEASE_SOURCE"
+          mpirun -np 4 python -m pytest -q -p no:cacheprovider tests/meep -m mpi4

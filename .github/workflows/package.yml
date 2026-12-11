@@ -1,0 +1,40 @@
+name: Package checks
+
+on:
+  workflow_call:
+    inputs:
+      python-version:
+        type: string
+        default: "3.13"
+
+permissions:
+  contents: read
+
+jobs:
+  core-package:
+    runs-on: ubuntu-26.04
+    timeout-minutes: 30
+    env:
+      PYTHONPATH: ""
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version: ${{ inputs.python-version }}
+          cache: pip
+      - name: Build and install pure release without Meep
+        run: |
+          python -m pip install "setuptools>=77" build twine pytest
+          mkdir -p "$RUNNER_TEMP/dist" "$RUNNER_TEMP/release"
+          python -m build --no-isolation --outdir "$RUNNER_TEMP/dist"
+          python -m twine check "$RUNNER_TEMP"/dist/*
+          wheel=("$RUNNER_TEMP"/dist/tama_m-*-py3-none-any.whl)
+          python -m pip install "${wheel[0]}"
+          tar -xzf "$RUNNER_TEMP"/dist/tama_m-*.tar.gz -C "$RUNNER_TEMP/release"
+          source_dir=$(find "$RUNNER_TEMP/release" -mindepth 1 -maxdepth 1 -type d -name 'tama_m-*')
+          echo "TAMA_RELEASE_SOURCE=${source_dir}" >> "$GITHUB_ENV"
+          python -c "import importlib.util, pathlib, tama_m; assert importlib.util.find_spec('meep') is None; assert importlib.util.find_spec('tama_m_native') is None; assert 'site-packages' in pathlib.Path(tama_m.__file__).parts"
+      - name: Run installed package and import-isolation checks
+        run: |
+          cd "$TAMA_RELEASE_SOURCE"
+          python -m pytest -q tests/common
